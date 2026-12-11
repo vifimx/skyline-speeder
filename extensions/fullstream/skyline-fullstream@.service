@@ -1,0 +1,12 @@
+[Unit]
+Description=Handle a local full-stream policy request
+[Service]
+ExecStart=/usr/bin/python3 -B /usr/local/lib/skyline-fullstream/control.py bridge
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+RuntimeMaxSec=45
+UMask=0077
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true

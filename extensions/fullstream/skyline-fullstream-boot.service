@@ -1,0 +1,9 @@
+[Unit]
+Description=Restore the pinned full-stream policy
+After=sys-fs-bpf.mount
+Before=skyline-speederd.service
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -B /usr/local/lib/skyline-fullstream/control.py boot
+[Install]
+RequiredBy=skyline-speederd.service
