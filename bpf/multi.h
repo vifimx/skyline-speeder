@@ -20,6 +20,19 @@ struct {
     __type(key, __u32);
     __type(value, struct multi_policy);
 } sky_multi_v2 SEC(".maps");
+/* Cookie-scoped userspace decision, with a monotonic deadline. The two
+ * observed counters are incremented only on eligible data packets. */
+struct joint_action {
+    __u64 until, blocked_until, data_bytes, retry_bytes, brake_bytes;
+    __u32 data_factor, retry_factor, data_gap_us, retry_gap_us;
+};
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 8192);
+    __type(key, __u64);
+    __type(value, struct joint_action);
+} joint_actions SEC(".maps");
+
 struct flow_sample {
     __u64 time;
     __u64 hold_until;

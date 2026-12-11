@@ -17,6 +17,7 @@ Build the repository's BPF objects as described in the top-level Makefile and in
 ```sh
 install -d /usr/local/lib/skyline-fullstream
 install -m 0755 control.py fq_limit.py /usr/local/lib/skyline-fullstream/
+install -m 0644 joint_config.py /usr/local/lib/skyline-fullstream/
 install -m 0644 skyline-fullstream*.service skyline-fullstream.socket /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable skyline-fullstream-boot.service
@@ -54,3 +55,59 @@ State also reports `level_bytes` and `level_clock`. Subtract observations for th
 For example, `"schedules":{"3":[[3000,250],[7000,0]]}` at a 200 ms smoothed RTT requests departures at 0, 8 and 15 ms. Delays are cumulative and fq schedules the departures subject to its horizon, queue capacity and available link bandwidth. Without a per-copy override, the default gap for N ≥ 3 is the reference delay divided by N(N−1)/2, rounded down to whole milliseconds when at least 1 ms. The 2x through 4x profiles can also inherit their configured uniform spacing.
 
 `sky_multi_v2` publishes the complete policy in one hash update. Upgrade the controller and TC object together. The controller imports an existing JSON policy with its previous thresholds and spacing, and supplies defaults for the new fields. The compiled bounded loop permits up to 31 extra copies. `multi_levels` counts eligible original skb bytes by selected factor and `multi_brakes` counts local automatic backoffs. Existing redundancy counters count clone submissions and local helper failures. Measure delivered application bytes at the client to compare configurations.
+
+## Joint per-route tuning
+
+Install `joint_config.py` and `joint_worker.py` alongside `control.py`, install
+`skyline-joint.service` in the system unit directory, then run
+`systemctl daemon-reload` and `systemctl enable --now skyline-joint.service`.
+Use a matching TC object containing `joint_actions`. After checking status, select
+`joint` in the site or run `control.py joint`. Existing modes and saved legacy policies
+remain supported. Boot restores the global mode and settings. The worker discovers
+the attached program and starts with fresh socket cookies after a restart.
+
+Joint mode applies to eligible TCP data on Skyline sockets. The worker samples the
+sender's established Internet sockets once per second using inet_diag via ss.
+A socket cookie identifies a connection to both inet_diag and TC. Only active data
+senders participate in the concurrent-flow count for a peer. The worker installs a
+time-limited action for each eligible cookie. Each action specifies independent
+normal and retransmitted total counts and uniform adjacent gaps, even at equal
+counts. The first data before classification, stale or absent decisions, excessive
+RTT inflation and local failure backoff use one transmission. SYN handling follows
+the existing handshake policy. No per-packet database or network lookups occur.
+
+The four candidate lists under `learning` accept independent sorted values. A
+singleton locks one coordinate. Counts include the original (1–32); spacings are
+milliseconds (0–1000, one microsecond resolution). The selector seeds single and
+concurrent senders separately, projected onto permitted candidates. It scores
+sampled actions by a recency-weighted mean log reward, shrinks sparse estimates
+toward the context average and occasionally tests a neighboring coordinate using
+an upper-confidence bonus. IP group, region/operator, local time slot, prior
+retransmitted-byte ratio and prior acknowledged rate affect historical weights.
+The reward combines acknowledged payload throughput and a low percentile of
+one-second samples. Short transition windows, predominantly protected intervals
+and severely window-limited observations are available for diagnosis but do not
+train the policy. Sender retransmitted bytes can include reordering. A transport
+window is not an end-to-end application benchmark.
+
+By default logs are local and private, retained for seven days and at most
+100000 samples. A periodic purge enforces both limits; setting retention to zero
+clears stored history and disables disk learning. Keep the directory
+`/var/lib/skyline-joint` private, including its SQLite WAL and HMAC key. Address
+and subnet groups store keyed identifiers (IPv4 /24, IPv6 /56); group-only mode
+omits that identifier. Optional keep_rules override the retention period by private peer identifier, region or operator, with the most specific matching rule first. Global zero disables every group. Older entries expire according to the retention policy.
+Each logged window links to a saved configuration snapshot. The revision includes
+the persisted Skyline, copy policy and fq settings, so unrelated configurations do
+not train each other. Changing log limits or candidate lists reuses compatible observations; excluded actions are filtered before selection. Availability and effective setting adoption are reported by
+the worker heartbeat. `joint_status.flows` contains kernel action readback and
+separate counts of bytes that actually used each branch. No traffic produces no
+effective sample. The evidence is an egress decision, not a count of delivered
+duplicate packets.
+
+Optional offline labels require Python maxminddb. Set `SKYLINE_GEO_DB` to a local
+City MMDB and `SKYLINE_ISP_DB` to a local ASN/operator MMDB in a systemd drop-in.
+Missing labels fall back to `?`. User-supplied CIDR rules override either database
+using longest-prefix matching. No visitor address is sent to an external service.
+Use an IANA time zone for grouping. The socket bridge also supports `op: history`
+with a text filter and exclusive row cursor, or a configuration revision for snapshot
+lookup. Switch to an existing fixed/auto policy to leave joint mode immediately.

@@ -517,10 +517,13 @@ static __always_inline void skyline_redundancy_duplicate(struct __sk_buff *skb,
     bool handshake;
     __u32 zero = 0;
     const struct multi_policy *policy = bpf_map_lookup_elem(&sky_multi_v2, &zero);
-    bool full = policy && (policy->mode == 1 || policy->mode == 2) &&
+    bool full = policy && (policy->mode >= 1 && policy->mode <= 3) &&
                 policy->factor >= 1 && policy->factor <= MULTI_LIMIT;
     __u32 rtt_us = 0;
     bool brake = false;
+    bool joint = full && policy->mode == 3;
+    struct joint_action *action = 0;
+    __u32 joint_gap = 0;
     bool adaptive = full && policy->mode == 2;
     __u32 factor = full && !adaptive ? policy->factor : 2;
 
@@ -540,6 +543,8 @@ static __always_inline void skyline_redundancy_duplicate(struct __sk_buff *skb,
         return;
 
     handshake = tcp->syn;
+    if (joint) factor = 1;
+    if (handshake && joint) factor = 2;
     if (handshake && factor > 2)
         factor = 2;
     sk = skb->sk;
@@ -567,7 +572,26 @@ static __always_inline void skyline_redundancy_duplicate(struct __sk_buff *skb,
             rtt_us = tp->srtt_us >> 3;
             if (adaptive)
                 factor = data_factor(skb, tp, policy, &brake);
-            if (full && !brake && policy->retrans_factor &&
+            if (joint) {
+                __u64 cookie = bpf_get_socket_cookie(skb), now = bpf_ktime_get_ns();
+                action = bpf_map_lookup_elem(&joint_actions, &cookie);
+                if (action && now < action->until) {
+                    __u32 floor = tp->rtt_min.s[0].v;
+                    if (now < action->blocked_until || (floor && (__u64)rtt_us * 100 >
+                        (__u64)floor * policy->rtt_percent + (__u64)policy->slack_us * 100)) {
+                        __sync_fetch_and_add(&action->brake_bytes, skb->len);
+                    } else if (skyline_is_retransmit(skb, l4_off, 0)) {
+                        factor = action->retry_factor;
+                        joint_gap = action->retry_gap_us;
+                        __sync_fetch_and_add(&action->retry_bytes, skb->len);
+                    } else {
+                        factor = action->data_factor;
+                        joint_gap = action->data_gap_us;
+                        __sync_fetch_and_add(&action->data_bytes, skb->len);
+                    }
+                }
+            }
+            if (full && !joint && !brake && policy->retrans_factor &&
                 skyline_is_retransmit(skb, l4_off, 0))
                 factor = policy->retrans_factor;
             __u64 *original_bytes = bpf_map_lookup_elem(&multi_levels, &factor);
@@ -599,7 +623,9 @@ static __always_inline void skyline_redundancy_duplicate(struct __sk_buff *skb,
         if (copy >= factor)
             break;
         __u64 step = gap;
-        if (full && !handshake) {
+        if (joint && !handshake) {
+            step = joint_gap;
+        } else if (full && !handshake) {
             const struct copy_gap *g = &policy->schedule[(factor - 1) & (MULTI_LIMIT-1)][copy-1];
             if (g->us != (__u32)-1) step = g->us;
             step += (__u64)rtt_us * g->rtt_bp / 10000;
@@ -611,6 +637,10 @@ static __always_inline void skyline_redundancy_duplicate(struct __sk_buff *skb,
         if (bpf_clone_redirect(skb, skb->ifindex, 0)) {
             if (stats)
                 stats->clone_failed++;
+            if (joint && action) {
+                action->blocked_until = bpf_ktime_get_ns() + (__u64)policy->backoff_ms * 1000000;
+                break;
+            }
             if (adaptive) {
                 if (!handshake)
                     local_backoff(skb, policy->backoff_ms);

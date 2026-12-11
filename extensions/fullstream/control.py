@@ -14,6 +14,7 @@ import time
 import tomllib
 
 import fq_limit
+import joint_config
 
 PIN = "/sys/fs/bpf/sky_multi_v2"
 DIR = Path("/etc/skyline-speeder")
@@ -28,7 +29,7 @@ EXTRA = ["minimum", "retrans_factor", "probe"]
 DEFAULT.update(minimum=1, retrans_factor=0, probe=0, schedules={})
 WORDS = len(NAMES) + len(EXTRA) + 2 * LIMIT * LIMIT
 CHANNEL_FILE = DIR / "fq-channels"
-MODES = ["original", "fixed", "auto"]
+MODES = ["original", "fixed", "auto", "joint"]
 MAX = 0xffffffff
 
 
@@ -107,6 +108,7 @@ def validate(p):
 
 def put(p):
     p = {**DEFAULT, **p}
+    p.pop('learning', None)
     validate(p)
     vals = [MODES.index(p["mode"])] + [MAX if p[k] is None else p[k] for k in NAMES[1:]]
     vals.extend(p[k] for k in EXTRA)
@@ -163,6 +165,9 @@ def state():
     saved = {**DEFAULT, **json.loads(contents(CONFIG) or "{}"),
              "channels": int(CHANNEL_FILE.read_text()) if CHANNEL_FILE.exists() else None,
              "fq_limit": int(FQ_CONFIG.read_text()) if FQ_CONFIG.exists() else None}
+    learning = joint_config.validate({**joint_config.DEFAULT, **saved.get("learning", {})})
+    saved["learning"] = learning
+    live["learning"] = learning
     maps = [bp("map", "show", "id", i) for i in ids]
     cfg_id, = [m["id"] for m in maps if m["name"] == "redundancy_conf"]
     gate = bp("map", "lookup", "id", cfg_id, *KEY)["formatted"]["value"]
@@ -170,11 +175,14 @@ def state():
     rows = bp("map", "dump", "id", levels_id)
     levels = {row["formatted"]["key"]: sum(cpu["value"] for cpu in row["formatted"]["values"])
               for row in rows}
+    supported = any(m["name"] == "joint_actions" for m in maps)
+    worker = joint_config.status()
+    worker["matches_settings"] = worker.get("settings_hash") == joint_config.digest(learning)
     revision = hashlib.sha256(json.dumps([live, saved, prog["id"], gate], sort_keys=True).encode()).hexdigest()
     return dict(live=live, saved=saved, revision=revision, enabled=bool(gate["enabled"]),
                 reference_us=gate["delay_us"], fq_max=min(r["options"]["limit"] for r in queues),
                 queues=len(queues), max_channels=maximum, max_factor=LIMIT, program=prog["id"],
-                level_bytes=levels, level_clock=time.monotonic())
+                joint_supported=supported, joint_status=worker, level_bytes=levels, level_clock=time.monotonic())
 
 
 def restore(j):
@@ -193,6 +201,9 @@ def apply(req):
     if req.get("revision") != before["revision"]:
         return 409, {"error": "Settings changed. Reload before saving."}
     args = dict(req["values"])
+    learning = joint_config.validate(args.pop("learning", before["live"]["learning"]))
+    if args.get("mode") == "joint" and not before["joint_supported"]:
+        raise ValueError("Attached TC program does not implement joint tuning")
     limit = args.pop("fq_limit")
     channels = args.pop("channels", before["live"]["channels"])
     for k in (*EXTRA, "schedules"):
@@ -214,11 +225,11 @@ def apply(req):
         if channels != before["live"]["channels"] or limit != before["live"]["fq_limit"]:
             fq_limit.apply(limit)
         put(args)
-        atomic(CONFIG, json.dumps(args, indent=2) + "\n")
+        atomic(CONFIG, json.dumps(dict(args, learning=learning), indent=2) + "\n")
         atomic(FQ_CONFIG, str(limit) + "\n")
         if channels is not None:
             atomic(CHANNEL_FILE, str(channels) + "\n")
-        expected = dict(args, channels=channels, fq_limit=limit)
+        expected = dict(args, learning=learning, channels=channels, fq_limit=limit)
         after = state()
         if after["live"] != expected or after["saved"] != expected:
             raise RuntimeError("Post-apply verification failed")
@@ -245,6 +256,10 @@ def handle(req):
         return 200, {"ready": True}
     if JOURNAL.exists():
         restore(json.loads(JOURNAL.read_text()))
+    if req.get("op") == "peer":
+        return 200, joint_config.resolve_peer(req.get("address"))
+    if req.get("op") == "history":
+        return 200, joint_config.history(req.get("before"),req.get("search",""),req.get("config_revision"))
     if req.get("op") == "state":
         return 200, state()
     if req.get("op") == "apply":
@@ -261,14 +276,14 @@ def main():
             if len(line) > 65536:
                 raise ValueError("Request too large")
             req = json.loads(line)
-            if not isinstance(req, dict) or req.get("op") not in ("state", "apply"):
+            if not isinstance(req, dict) or req.get("op") not in ("state", "apply", "history", "peer"):
                 raise ValueError("Unknown operation")
         elif arg in ("status", "boot"):
             req = {"op":"state" if arg == "status" else "boot"}
         else:
             before = state()
             values = before["live"].copy()
-            if arg == "original":
+            if arg in ("original","joint"):
                 values["mode"] = arg
             elif arg in [f"{m}-{n}" for m in ("fixed", "auto") for n in range(1,LIMIT+1)]:
                 mode, n = arg.split("-")
