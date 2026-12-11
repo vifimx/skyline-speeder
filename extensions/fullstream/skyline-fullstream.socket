@@ -1,0 +1,8 @@
+[Unit]
+Description=Local full-stream policy management
+[Socket]
+ListenStream=/run/skyline-fullstream.sock
+Accept=yes
+SocketMode=0600
+[Install]
+WantedBy=sockets.target

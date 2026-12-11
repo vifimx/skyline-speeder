@@ -137,3 +137,7 @@ GPL-2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE); copyright (c) 2026 **CYBER
 Exclusively sponsored by **[Skyline Connect](https://www.skylineconnect.io)**
 
 </div>
+
+## Optional full-stream redundancy
+
+The [full-stream controller](extensions/fullstream/README.md) documents fixed and adaptive TCP copies, per-flow fq limits, the local policy API, installation and rollback.

@@ -467,6 +467,12 @@ static __always_inline bool skyline_runs_skyline_cc(struct tcp_sock *tp)
     return true;
 }
 
+/* Use constant offsets from the original context register. LLVM can otherwise
+ * merge cb stores through a derived pointer rejected by the tc verifier. */
+#define SKYLINE_SET_CB(skb, index, value) \
+    asm volatile("*(u32 *)(%0 + %c2) = %1" :: "r"(skb), "r"((__u32)(value)), \
+                 "i"(offsetof(struct __sk_buff, cb[index])) : "memory")
+
 /* The second pass of a copy made by skyline_redundancy_duplicate(): the
  * clone comes straight back through this hook, without a socket, still
  * carrying the tag and the delay written into cb[] before cloning. Stamping
@@ -481,26 +487,19 @@ static __always_inline bool skyline_redundancy_copy(struct __sk_buff *skb)
     if (skb->cb[0] != SKYLINE_REDUNDANCY_TAG || skb->sk)
         return false;
     delay_us = skb->cb[1];
-    skb->cb[0] = 0;
-    skb->cb[1] = 0;
+    SKYLINE_SET_CB(skb, 0, 0);
+    SKYLINE_SET_CB(skb, 1, 0);
     if (delay_us)
         bpf_skb_set_tstamp(skb, bpf_ktime_get_ns() + (__u64)delay_us * 1000ULL,
                            SKYLINE_SKB_CLOCK_MONOTONIC);
     return true;
 }
 
-/* First pass: decides whether this packet is one skyline_abi.h's
- * struct skyline_redundancy_config says to send twice, and if so clones it
- * back to the same device. Everything that is not clearly one of those --
- * a packet this parser cannot place, a SYN or data segment of a socket that
- * is not skyline_cc, a segment past the first `bytes` -- goes out once,
- * untouched. A SYN-ACK is the exception: see below.
- *
- * The data offset is where the segment starts within everything the
- * connection has sent: bytes_acked, which the kernel counts in 64 bits for
- * the connection's whole life, plus how far past snd_una the segment
- * starts, so this needs no per-connection state. Retransmissions of that
- * range are copied too.
+#include "multi.h"
+
+/* Stock mode duplicates only the configured first-flight byte range. A valid
+ * full-stream policy extends eligibility to the entire skyline_cc data flow.
+ * Pure ACKs and packets without a supported TCP header remain ineligible.
  */
 static __always_inline void skyline_redundancy_duplicate(struct __sk_buff *skb,
                                                      struct skyline_redundancy_config *cfg,
@@ -516,6 +515,12 @@ static __always_inline void skyline_redundancy_duplicate(struct __sk_buff *skb,
     __u8 old_tos;
     __u16 old_hw;
     bool handshake;
+    __u32 zero = 0;
+    const struct multi_policy *policy = bpf_map_lookup_elem(&sky_multi_v1, &zero);
+    bool full = policy && (policy->mode == 1 || policy->mode == 2) &&
+                policy->factor >= 1 && policy->factor <= 4;
+    bool adaptive = full && policy->mode == 2;
+    __u32 factor = full && !adaptive ? policy->factor : 2;
 
     if ((void *)(eth + 1) > data_end)
         return;
@@ -553,29 +558,55 @@ static __always_inline void skyline_redundancy_duplicate(struct __sk_buff *skb,
 
             if (skb->len <= header_len)
                 return; /* pure ACK, bare FIN */
-            /* In 64 bits: the 32-bit sequence space comes round every
-             * 4 GiB, and an offset taken in it put the first `bytes` of
-             * every 4 GiB of a connection inside the range again.
-             */
-            if (tp->bytes_acked + (__u32)(bpf_ntohl(tcp->seq) - tp->snd_una) >= cfg->bytes)
+            if (!full && tp->bytes_acked + (__u32)(bpf_ntohl(tcp->seq) - tp->snd_una) >= cfg->bytes)
                 return;
+            if (adaptive)
+                factor = data_factor(skb, tp, policy);
+            __u64 *original_bytes = bpf_map_lookup_elem(&multi_levels, &factor);
+            if (original_bytes)
+                *original_bytes += skb->len;
         }
     }
 
-    len = skb->len;
-    skb->cb[0] = SKYLINE_REDUNDANCY_TAG;
-    skb->cb[1] = cfg->delay_us;
-    if (bpf_clone_redirect(skb, skb->ifindex, 0)) {
-        if (stats)
-            stats->clone_failed++;
-    } else if (stats) {
-        stats->packets++;
-        stats->bytes += len;
-        if (handshake)
-            stats->handshakes++;
+    /* Keep the sum of scheduled copy delays within the original one-copy
+     * budget. With 10ms: 2x -> 10ms; 3x -> 3,6ms; 4x -> 1,2,3ms.
+     * FQ counts waiting skbs per flow, including delayed orphaned copies. */
+    __u32 gap = cfg->delay_us;
+    if (factor >= 3) {
+        gap /= factor == 3 ? 3 : 6;
+        if (gap >= 1000)
+            gap -= gap % 1000;
     }
-    skb->cb[0] = 0;
-    skb->cb[1] = 0;
+    if (full) {
+        __u32 override = factor == 4 ? policy->gap4_us :
+                         factor == 3 ? policy->gap3_us : policy->gap2_us;
+        if (override != (__u32)-1)
+            gap = override;
+    }
+    len = skb->len;
+#pragma unroll
+    for (int copy = 1; copy < 4; copy++) {
+        if (copy >= factor)
+            break;
+        SKYLINE_SET_CB(skb, 0, SKYLINE_REDUNDANCY_TAG);
+        SKYLINE_SET_CB(skb, 1, gap * copy);
+        if (bpf_clone_redirect(skb, skb->ifindex, 0)) {
+            if (stats)
+                stats->clone_failed++;
+            if (adaptive) {
+                if (!handshake)
+                    local_backoff(skb, policy->backoff_ms);
+                break;
+            }
+        } else if (stats) {
+            stats->packets++;
+            stats->bytes += len;
+            if (handshake)
+                stats->handshakes++;
+        }
+    }
+    SKYLINE_SET_CB(skb, 0, 0);
+    SKYLINE_SET_CB(skb, 1, 0);
 }
 
 SEC("tc")
