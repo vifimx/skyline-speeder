@@ -45,6 +45,7 @@ class JointTest(unittest.TestCase):
             rate,
             "v",
             "flow",
+            0,
         )
         self.db.execute(
             "INSERT INTO samples VALUES(NULL," + ",".join("?" * len(row)) + ")", row
@@ -91,6 +92,23 @@ class JointTest(unittest.TestCase):
         self.assertFalse(cfg.history()["rows"])
         self.assertEqual(
             self.db.execute("SELECT count(*) FROM configs").fetchone()[0], 0
+        )
+
+    def test_window_and_recovery_separate_anchors(self):
+        ctx = ("peer", "R", "I", 1, 1, 0, 1)
+        self.sample([5, 6, 5, 5], 150)
+        self.assertEqual(
+            worker.choose(self.db, self.config, "v", ctx, self.now, 8 * 1048576),
+            (4, 4, 3, 3),
+        )
+        self.assertEqual(
+            worker.choose(self.db, self.config, "v", ctx, self.now, 16 * 1048576, True),
+            (4, 4, 3, 3),
+        )
+        self.config["retry_factors"] = [2]
+        self.assertEqual(
+            worker.choose(self.db, self.config, "v", ctx, self.now, 8 * 1048576, True),
+            (4, 2, 3, 3),
         )
 
     def test_model_reuses_compatible_actions_after_retention_change(self):

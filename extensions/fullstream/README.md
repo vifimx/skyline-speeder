@@ -85,9 +85,7 @@ toward the context average and occasionally tests a neighboring coordinate using
 an upper-confidence bonus. IP group, region/operator, local time slot, prior
 retransmitted-byte ratio and prior acknowledged rate affect historical weights.
 The reward combines acknowledged payload throughput and a low percentile of
-one-second samples. Short transition windows, predominantly protected intervals
-and severely window-limited observations are available for diagnosis but do not
-train the policy. Sender retransmitted bytes can include reordering. A transport
+one-second samples. Single flows separate small advertised windows (up to `small_window_mib`, default 9 MiB) from larger ones. The small-window seed is 4/4 copies with 3 ms spacing. After a new local backoff or substantial RTT protection the worker holds a conservative in-range candidate for `recovery_windows` evaluations (default two). The kernel cooldown still takes priority. Newly triggered protection contributes a throughput penalty, while inherited cooldowns, short transition windows and severely buffer-limited observations remain diagnostic. Sender retransmitted bytes can include reordering. A transport
 window is not an end-to-end application benchmark.
 
 By default logs are local and private, retained for seven days and at most

@@ -27,7 +27,7 @@ import joint_config as jc
 
 FMT = struct.Struct("=QQQQQIIII")
 SS_FIELDS = re.compile(
-    r"(?:^|\s)(sk|rtt|bytes_acked|bytes_retrans|bytes_sent|busy|rwnd_limited|sndbuf_limited):([^\s]+)"
+    r"(?:^|\s)(sk|rtt|snd_wnd|bytes_acked|bytes_retrans|bytes_sent|busy|rwnd_limited|sndbuf_limited):([^\s]+)"
 )
 NUMBER = re.compile(r"[0-9.]+")
 
@@ -212,6 +212,8 @@ def database():
         db.execute("ALTER TABLE samples ADD COLUMN model TEXT")
     if "flow" not in columns:
         db.execute("ALTER TABLE samples ADD COLUMN flow TEXT")
+    if "wnd" not in columns:
+        db.execute("ALTER TABLE samples ADD COLUMN wnd INTEGER")
     db.execute(
         "CREATE INDEX IF NOT EXISTS model_training ON samples(model,lanes,usable,ts)"
     )
@@ -295,14 +297,29 @@ def bins(speed, retry):
     return sum(retry >= x for x in (2, 10, 30)), sum(speed >= x for x in (10, 40, 100))
 
 
-def choose(db, cfg, rev, ctx, now):
+def window_class(size, threshold):
+    if not size:
+        return 0
+    return 1 if size <= threshold * 1048576 else 2
+
+
+def choose(db, cfg, rev, ctx, now, wnd=0, recovering=False):
     peer, reg, isp, lanes, slot, loss, speed = ctx
     axes = [cfg[k] for k in jc.AXES]
-    seed = (5, 6, 3, 3) if lanes == 1 else (3, 3, 5, 5)
+    capped = lanes == 1 and window_class(wnd, cfg["small_window_mib"]) == 1
+    seed = (
+        (3, 3, 5, 5)
+        if lanes != 1
+        else (4, 4, 3, 3)
+        if capped or recovering
+        else (5, 6, 3, 3)
+    )
     anchor = tuple(min(axis, key=lambda x: abs(x - v)) for axis, v in zip(axes, seed))
+    if recovering:
+        return anchor
     scores = {}
     rows = db.execute(
-        """SELECT ts,peer,region,isp,slot,loss_bin,speed_bin,params,mbps,retry_bytes,p10
+        """SELECT ts,peer,region,isp,slot,loss_bin,speed_bin,params,mbps,retry_bytes,p10,wnd,brake_bytes,normal_bytes
                        FROM samples WHERE model=? AND lanes=? AND usable=1 AND ts>?
                        ORDER BY ts DESC LIMIT 512""",
         (
@@ -313,7 +330,26 @@ def choose(db, cfg, rev, ctx, now):
             * 86400,
         ),
     )
-    for ts, p, r, i, t, l, b, params, mbps, retries, p10 in rows:
+    for (
+        ts,
+        p,
+        r,
+        i,
+        t,
+        l,
+        b,
+        params,
+        mbps,
+        retries,
+        p10,
+        old_wnd,
+        brake,
+        normal,
+    ) in rows:
+        if lanes == 1 and window_class(wnd, cfg["small_window_mib"]) != window_class(
+            old_wnd, cfg["small_window_mib"]
+        ):
+            continue
         if ts <= now - keep_days(cfg, (p, r, i)) * 86400:
             continue
         action = tuple(json.loads(params))
@@ -338,6 +374,7 @@ def choose(db, cfg, rev, ctx, now):
         reward = (1 - floor_weight) * math.log1p(mbps) + floor_weight * math.log1p(
             mbps if p10 is None else p10
         )
+        reward -= 0.5 * brake / max(1, normal + retries + brake)
         scores[action] = (rate + weight * reward, count + weight)
     if not scores:
         return anchor
@@ -380,7 +417,7 @@ def configuration():
     with (control.DIR / "speeder.toml").open("rb") as f:
         skyline = tomllib.load(f)
     snapshot = {
-        "version": 2,
+        "version": 3,
         "fq_limit": control.contents(control.FQ_CONFIG),
         "channels": control.contents(control.CHANNEL_FILE),
         "policy": raw,
@@ -459,17 +496,28 @@ def run():
                 lanes = 1 if peers[row["ip"]] == 1 else 4
                 bounds = old and tick - old["start"] >= cfg["epoch_s"]
                 concurrency_change = old and old["ctx"][3] != lanes
+                settle_until = (
+                    old["settle_until"] if old and not concurrency_change else 0
+                )
                 if old and (bounds or concurrency_change):
                     m, rt, limited, busy = measure(
                         old["first"], row, tick - old["start"]
                     )
                     if seen and sum(seen[2:5]):
                         normal, red, brake = seen[2:5]
+                        new_brake = seen[1] > old["initial_block"] or (
+                            brake > 0.25 * (normal + red + brake)
+                            and old["initial_block"] <= old["start"] * 1e9
+                        )
+                        if new_brake and not concurrency_change:
+                            settle_until = (
+                                tick + cfg["recovery_windows"] * cfg["epoch_s"]
+                            )
                         usable = int(
                             bounds
                             and not concurrency_change
                             and normal > 0
-                            and brake < 0.1 * (normal + red + brake)
+                            and (brake < 0.1 * (normal + red + brake) or new_brake)
                             and limited < 85
                             and busy >= 0.45 * (tick - old["start"]) * 1000
                         )
@@ -484,7 +532,7 @@ def run():
                             )
                             db.execute(
                                 "INSERT INTO samples VALUES (NULL,"
-                                + ",".join("?" * 21)
+                                + ",".join("?" * 22)
                                 + ")",
                                 (
                                     now,
@@ -502,6 +550,7 @@ def run():
                                     p10,
                                     model,
                                     old["flow"],
+                                    old["wnd"],
                                 ),
                             )
                             db.commit()
@@ -520,13 +569,17 @@ def run():
                         // cfg["time_block_h"]
                     )
                     ctx = (*identity, lanes, slot, *bins(rate, retry))
-                    action = choose(db, cfg, model, ctx, now)
+                    wnd = int(row.get("snd_wnd", 0))
+                    action = choose(db, cfg, model, ctx, now, wnd, tick < settle_until)
                     kernel.write(cookie, action, cfg["epoch_s"], seen[1] if seen else 0)
                     flow = hmac.new(
                         labels.salt, f"{boot}:{cookie}".encode(), hashlib.sha256
                     ).hexdigest()[:10]
                     decisions[cookie] = {
                         "flow": flow,
+                        "wnd": wnd,
+                        "settle_until": settle_until,
+                        "initial_block": seen[1] if seen else 0,
                         "action": action,
                         "first": row,
                         "start": tick,
@@ -545,6 +598,8 @@ def run():
                         action=[seen[5], seen[6], seen[7] / 1000, seen[8] / 1000]
                         if seen
                         else decision["action"],
+                        wnd=decision["wnd"],
+                        recovering=tick < decision["settle_until"],
                         mbps=round(rate, 2),
                         retrans=round(retry, 2),
                         data_bytes=seen[2] if seen else 0,

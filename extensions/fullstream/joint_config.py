@@ -24,6 +24,8 @@ DEFAULT = dict(
     half_life_h=12,
     exploration_pct=15,
     floor_weight_pct=15,
+    small_window_mib=9,
+    recovery_windows=2,
     time_block_h=3,
     timezone="Asia/Shanghai",
     ip_scope="address",
@@ -60,6 +62,8 @@ def validate(cfg):
         half_life_h=(1, 8760),
         exploration_pct=(0, 100),
         floor_weight_pct=(0, 100),
+        small_window_mib=(1, 256),
+        recovery_windows=(0, 16),
         time_block_h=(1, 24),
     )
     for k, (low, high) in bounds.items():
@@ -176,7 +180,7 @@ def history(before=None, search="", revision=None):
             return {"settings": json.loads(row[0]) if row else None}
         rows = db.execute(
             """SELECT id,ts,peer,region,isp,lanes,slot,params,mbps,retrans,rtt,limited,
-                            normal_bytes,retry_bytes,brake_bytes,usable,revision,p10,loss_bin,speed_bin,flow
+                            normal_bytes,retry_bytes,brake_bytes,usable,revision,p10,loss_bin,speed_bin,flow,wnd
                             FROM samples WHERE id<? AND (instr(peer,?) OR instr(region,?) OR instr(isp,?))
                             ORDER BY id DESC LIMIT 20""",
             (before, search, search, search),
