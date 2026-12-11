@@ -10,6 +10,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 
 import fq_limit
@@ -162,12 +163,18 @@ def state():
     saved = {**DEFAULT, **json.loads(contents(CONFIG) or "{}"),
              "channels": int(CHANNEL_FILE.read_text()) if CHANNEL_FILE.exists() else None,
              "fq_limit": int(FQ_CONFIG.read_text()) if FQ_CONFIG.exists() else None}
-    cfg_id, = [i for i in ids if bp("map", "show", "id", i)["name"] == "redundancy_conf"]
+    maps = [bp("map", "show", "id", i) for i in ids]
+    cfg_id, = [m["id"] for m in maps if m["name"] == "redundancy_conf"]
     gate = bp("map", "lookup", "id", cfg_id, *KEY)["formatted"]["value"]
+    levels_id, = [m["id"] for m in maps if m["name"] == "multi_levels"]
+    rows = bp("map", "dump", "id", levels_id)
+    levels = {row["formatted"]["key"]: sum(cpu["value"] for cpu in row["formatted"]["values"])
+              for row in rows}
     revision = hashlib.sha256(json.dumps([live, saved, prog["id"], gate], sort_keys=True).encode()).hexdigest()
     return dict(live=live, saved=saved, revision=revision, enabled=bool(gate["enabled"]),
                 reference_us=gate["delay_us"], fq_max=min(r["options"]["limit"] for r in queues),
-                queues=len(queues), max_channels=maximum, max_factor=LIMIT, program=prog["id"])
+                queues=len(queues), max_channels=maximum, max_factor=LIMIT, program=prog["id"],
+                level_bytes=levels, level_clock=time.monotonic())
 
 
 def restore(j):
