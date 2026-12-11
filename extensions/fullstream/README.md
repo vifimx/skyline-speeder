@@ -4,9 +4,11 @@ This optional extension sends additional copies on the configured TC egress hook
 
 ## Packet selection
 
-Skyline's redundancy enable flag is the master switch. With an empty policy map or `original`, the stock first-flight byte limit applies. Fixed mode applies to eligible skyline_cc TCP data including retransmissions for the entire flow. The multiplier counts the original packet. Pure ACKs are skipped. As in stock Skyline, SYN-ACKs with a socket qualify independently of congestion control. Auto mode sends two handshake copies and starts data at one copy. UDP/QUIC and other established congestion-control flows are outside this policy.
+Skyline's redundancy enable flag is the master switch. With an empty policy map or `original`, the stock first-flight byte limit applies. Fixed mode covers eligible skyline_cc TCP payloads for the entire flow. The multiplier includes the original. A separate override can select another profile when Skyline identifies a previously sent TCP byte range. Pure ACKs are skipped. SYN-ACKs with a socket qualify independently of congestion control and handshakes use at most two transmissions. The extension targets TCP. A proxy connection using skyline_cc qualifies, while QUIC uses UDP.
 
-Each socket's automatic state is keyed by its kernel cookie. Defaults evaluate after 1 s and at least 16 sent data segments. The ratio is delta total retransmissions divided by delta data segments sent, a sender-side signal that can include reordering. Targets are 2x at 2%, 3x at 8%, 4x at 16%, and 1x below 1%. Between 1% and 2% retain the current level. Rise by one level per window and fall one level after three lower-target windows. Return to 1x when a 4 s sparse window has too few samples or smoothed RTT exceeds 150% of minimum RTT plus 20 ms. A local clone failure cools that socket down for 10 s. Fixed mode keeps the requested factor even on clone failure. Extra traffic can worsen congestion.
+Each automatic connection starts at its configured minimum. With the default thresholds, a window of at least 1 s and 16 sent segments maps retransmission ratios of 2%, 8% and 16% to targets of 2x, 3x and 4x. Above the fourth threshold each additional four percentage points raises the target by one. Below 1% the target falls to the minimum. These sender-side counters include some effects of reordering. The threshold algorithm climbs one step per evaluation and descends after three lower-target windows by default.
+
+The optional throughput probe compares newly acknowledged bytes per elapsed time in adjacent windows. Each window covers at least the configured sample time and four smoothed RTTs. It tests a neighboring multiplier, keeps an improvement above 5%, and otherwise returns to the previous level. A changing route or an application pause can affect the comparison. Both algorithms use one transmission during sparse traffic, RTT congestion or clone-failure backoff, including for retransmissions. Fixed mode keeps its selected multiplier.
 
 ## Installation and operation
 
@@ -34,7 +36,10 @@ The root-only Unix stream socket accepts one newline-terminated JSON request. `{
 
 | Field | Unit and meaning |
 | --- | --- |
-| mode, factor | original, fixed, auto. Fixed total copies or automatic upper bound from 1 to 4. |
+| mode, factor | original, fixed, auto. Fixed total transmissions or automatic upper bound from 1 to 32 in this build. |
+| minimum, probe | Automatic lower bound and strategy (0 for threshold tracking, 1 for acknowledged-throughput probes). |
+| retrans_factor | 0 follows regular data. Values 1 through 32 select a separate total count for retransmitted data. Automatic backoff takes precedence. |
+| schedules | Per-multiplier list of adjacent intervals. Key N takes N−1 pairs of [microseconds or null, RTT basis points]. A null base inherits that multiplier's spacing. A zero base starts at zero. Add 0 through 10000 basis points of the socket's smoothed RTT. |
 | gap2_us, gap3_us, gap4_us | Adjacent-copy spacing in microseconds. Zero sends immediately. Null inherits the daemon reference delay, divided by 1, 3 or 6 respectively. Divided values of at least 1 ms are rounded down to whole milliseconds. With a 10 ms reference the default positions are 10 ms, 3/6 ms, and 1/2/3 ms. |
 | low_bp, two_bp, three_bp, four_bp | Retransmission thresholds in basis points. 100 means 1%. |
 | sample_ms, sparse_ms, min_segments | Shortest evaluation interval, sparse-flow deadline, and minimum sample size. |
@@ -42,5 +47,8 @@ The root-only Unix stream socket accepts one newline-terminated JSON request. `{
 | rtt_percent, slack_us | Relative RTT ceiling and additive allowance in microseconds. |
 | backoff_ms | Cooldown after a local clone failure. |
 | fq_limit | Per-flow skb queue capacity per fq leaf, bounded by the smallest total leaf packet limit. |
+| channels | Number of active combined RX/TX queue pairs as reported by ethtool. Writes need driver support and an mq/fq layout. More hardware queues primarily distribute multiple flows. A qdisc may retain dormant leaves after reducing the active channel count. |
 
-`sky_multi_v1` is a single-entry pinned hash map. One replacement publishes the complete 16-word policy. `multi_levels` counts eligible original skb bytes by selected factor and `multi_brakes` counts local automatic backoffs. Existing redundancy counters count clone submissions and local helper failures. Actual delivery requires client-side measurement.
+For example, `"schedules":{"3":[[3000,250],[7000,0]]}` at a 200 ms smoothed RTT requests departures at 0, 8 and 15 ms. Delays are cumulative and fq schedules the departures subject to its horizon, queue capacity and available link bandwidth. Without a per-copy override, the default gap for N ≥ 3 is the reference delay divided by N(N−1)/2, rounded down to whole milliseconds when at least 1 ms. The 2x through 4x profiles can also inherit their configured uniform spacing.
+
+`sky_multi_v2` publishes the complete policy in one hash update. Upgrade the controller and TC object together. The controller imports an existing JSON policy with its previous thresholds and spacing, and supplies defaults for the new fields. The compiled bounded loop permits up to 31 extra copies. `multi_levels` counts eligible original skb bytes by selected factor and `multi_brakes` counts local automatic backoffs. Existing redundancy counters count clone submissions and local helper failures. Measure delivered application bytes at the client to compare configurations.

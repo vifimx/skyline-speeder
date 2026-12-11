@@ -14,7 +14,7 @@ import tomllib
 
 import fq_limit
 
-PIN = "/sys/fs/bpf/sky_multi_v1"
+PIN = "/sys/fs/bpf/sky_multi_v2"
 DIR = Path("/etc/skyline-speeder")
 CONFIG = DIR / "fullstream.json"
 FQ_CONFIG = DIR / "fq-flow-limit"
@@ -22,6 +22,11 @@ JOURNAL = DIR / ".fullstream-pending.json"
 KEY = ["key", "hex", "00", "00", "00", "00"]
 NAMES = "mode factor gap2_us gap3_us gap4_us low_bp two_bp three_bp four_bp sample_ms sparse_ms min_segments down_windows rtt_percent slack_us backoff_ms".split()
 DEFAULT = dict(zip(NAMES, ["original", 3, None, None, None, 100, 200, 800, 1600, 1000, 4000, 16, 3, 150, 20000, 10000]))
+LIMIT = 32
+EXTRA = ["minimum", "retrans_factor", "probe"]
+DEFAULT.update(minimum=1, retrans_factor=0, probe=0, schedules={})
+WORDS = len(NAMES) + len(EXTRA) + 2 * LIMIT * LIMIT
+CHANNEL_FILE = DIR / "fq-channels"
 MODES = ["original", "fixed", "auto"]
 MAX = 0xffffffff
 
@@ -61,7 +66,7 @@ def contents(p):
 
 
 def validate(p):
-    if not isinstance(p, dict) or set(p) != set(NAMES) or p["mode"] not in MODES:
+    if not isinstance(p, dict) or set(p) != set(DEFAULT) or p["mode"] not in MODES:
         raise ValueError("Invalid policy fields or mode")
     for k in NAMES[1:]:
         v = p[k]
@@ -71,19 +76,47 @@ def validate(p):
         maximum = MAX // 3 if gap else (10000 if k.endswith("_bp") else MAX)
         if type(v) is not int or not 0 <= v <= maximum:
             raise ValueError("Invalid value: " + k)
-    if not 1 <= p["factor"] <= 4:
-        raise ValueError("Factor must be 1 to 4")
+    if not 1 <= p["factor"] <= LIMIT:
+        raise ValueError("Factor must be within the advertised range")
     if not p["low_bp"] <= p["two_bp"] < p["three_bp"] < p["four_bp"]:
         raise ValueError("Retransmission thresholds must be ordered")
     if not 0 < p["sample_ms"] <= p["sparse_ms"] or min(p[k] for k in ("min_segments", "down_windows", "rtt_percent")) < 1:
         raise ValueError("Invalid observation or guard interval")
 
+    for k, lo, hi in (("minimum", 1, LIMIT), ("retrans_factor", 0, LIMIT), ("probe", 0, 1)):
+        if type(p[k]) is not int or not lo <= p[k] <= hi:
+            raise ValueError("Invalid " + k)
+    if p["mode"] == "auto" and p["minimum"] > p["factor"]:
+        raise ValueError("Automatic minimum exceeds maximum")
+    if not isinstance(p["schedules"], dict):
+        raise ValueError("Expected a table of copy schedules")
+    profiles = {str(i) for i in range(2, LIMIT + 1)}
+    for key, steps in p["schedules"].items():
+        if key not in profiles or not isinstance(steps, list) or len(steps) != int(key) - 1:
+            raise ValueError("Expected one interval for each additional copy")
+        for pair in steps:
+            if not isinstance(pair, list) or len(pair) != 2:
+                raise ValueError("Expected [microseconds, RTT basis points]")
+            us, bp = pair
+            if us is not None and (type(us) is not int or not 0 <= us < MAX):
+                raise ValueError("Invalid copy interval")
+            if type(bp) is not int or not 0 <= bp <= 10000:
+                raise ValueError("RTT share must be from 0 to 100 percent")
+
 
 def put(p):
+    p = {**DEFAULT, **p}
     validate(p)
     vals = [MODES.index(p["mode"])] + [MAX if p[k] is None else p[k] for k in NAMES[1:]]
+    vals.extend(p[k] for k in EXTRA)
+    steps = [MAX, 0] * (LIMIT * LIMIT)
+    for key, pairs in p["schedules"].items():
+        for i, (delay, rtt) in enumerate(pairs):
+            pos = 2 * ((int(key) - 1) * LIMIT + i)
+            steps[pos:pos + 2] = [MAX if delay is None else delay, rtt]
+    vals.extend(steps)
     command("bpftool", "map", "update", "pinned", PIN, *KEY, "value", "hex",
-            *[format(n, "02x") for n in struct.pack("=16I", *vals)])
+            *[format(n, "02x") for n in struct.pack(f"={WORDS}I", *vals)])
 
 
 def read_map():
@@ -91,8 +124,15 @@ def read_map():
     if not rows:
         return DEFAULT.copy()
     raw = rows[0]["value"]
-    vals = struct.unpack("=16I", bytes(int(v, 16) if isinstance(v, str) else v for v in raw))
-    p = dict(zip(NAMES, vals))
+    vals = struct.unpack(f"={WORDS}I", bytes(int(v, 16) if isinstance(v, str) else v for v in raw))
+    p = dict(zip(NAMES + EXTRA, vals))
+    p["schedules"] = {}
+    for n in range(2, LIMIT + 1):
+        pos = len(NAMES) + len(EXTRA) + 2 * (n - 1) * LIMIT
+        pairs = [[None if vals[j] == MAX else vals[j], vals[j + 1]]
+                 for j in range(pos, pos + 2 * (n - 1), 2)]
+        if any(pair != [None, 0] for pair in pairs):
+            p["schedules"][str(n)] = pairs
     p["mode"] = MODES[vals[0]]
     for k in NAMES[2:5]:
         if p[k] == MAX:
@@ -117,21 +157,27 @@ def state():
     limits = {r["options"]["flow_limit"] for r in queues}
     if len(limits) != 1:
         raise RuntimeError("Leaf queues have different per-flow limits")
-    live = dict(policy, fq_limit=limits.pop())
-    saved = dict(json.loads(contents(CONFIG) or json.dumps(DEFAULT)), fq_limit=int(contents(FQ_CONFIG)) if FQ_CONFIG.exists() else None)
+    current, maximum = fq_limit.channels()
+    live = dict(policy, fq_limit=limits.pop(), channels=current)
+    saved = {**DEFAULT, **json.loads(contents(CONFIG) or "{}"),
+             "channels": int(CHANNEL_FILE.read_text()) if CHANNEL_FILE.exists() else None,
+             "fq_limit": int(FQ_CONFIG.read_text()) if FQ_CONFIG.exists() else None}
     cfg_id, = [i for i in ids if bp("map", "show", "id", i)["name"] == "redundancy_conf"]
     gate = bp("map", "lookup", "id", cfg_id, *KEY)["formatted"]["value"]
     revision = hashlib.sha256(json.dumps([live, saved, prog["id"], gate], sort_keys=True).encode()).hexdigest()
     return dict(live=live, saved=saved, revision=revision, enabled=bool(gate["enabled"]),
                 reference_us=gate["delay_us"], fq_max=min(r["options"]["limit"] for r in queues),
-                queues=len(queues), program=prog["id"])
+                queues=len(queues), max_channels=maximum, max_factor=LIMIT, program=prog["id"])
 
 
 def restore(j):
-    put({k:j["live"][k] for k in NAMES})
+    put({k: j["live"].get(k, DEFAULT[k]) for k in DEFAULT})
+    if j["live"].get("channels") is not None:
+        fq_limit.set_channels(j["live"]["channels"])
     fq_limit.apply(j["live"]["fq_limit"])
     atomic(CONFIG, j["config"])
     atomic(FQ_CONFIG, j["fq"])
+    atomic(CHANNEL_FILE, j.get("channel_file"))
     atomic(JOURNAL, None)
 
 
@@ -141,19 +187,33 @@ def apply(req):
         return 409, {"error": "Settings changed. Reload before saving."}
     args = dict(req["values"])
     limit = args.pop("fq_limit")
+    channels = args.pop("channels", before["live"]["channels"])
+    for k in (*EXTRA, "schedules"):
+        args.setdefault(k, before["live"][k])
     validate(args)
+    args["schedules"] = {n: pairs for n, pairs in args["schedules"].items()
+                         if any(pair != [None, 0] for pair in pairs)}
+    if channels is None and before["live"]["channels"] is not None:
+        raise ValueError("Missing channel count")
+    if channels is not None and (type(channels) is not int or not 1 <= channels <= (before["max_channels"] or 0)):
+        raise ValueError("Unsupported channel count")
     if type(limit) is not int or not 1 <= limit <= before["fq_max"]:
         raise ValueError("Per-flow limit outside the live queue capacity")
-    previous = dict(live=before["live"], config=contents(CONFIG), fq=contents(FQ_CONFIG))
+    previous = dict(live=before["live"], config=contents(CONFIG), fq=contents(FQ_CONFIG), channel_file=contents(CHANNEL_FILE))
     atomic(JOURNAL, json.dumps(previous))
     try:
-        if limit != before["live"]["fq_limit"]:
+        if channels != before["live"]["channels"]:
+            fq_limit.set_channels(channels)
+        if channels != before["live"]["channels"] or limit != before["live"]["fq_limit"]:
             fq_limit.apply(limit)
         put(args)
         atomic(CONFIG, json.dumps(args, indent=2) + "\n")
         atomic(FQ_CONFIG, str(limit) + "\n")
+        if channels is not None:
+            atomic(CHANNEL_FILE, str(channels) + "\n")
+        expected = dict(args, channels=channels, fq_limit=limit)
         after = state()
-        if after["live"] != req["values"] or after["saved"] != req["values"]:
+        if after["live"] != expected or after["saved"] != expected:
             raise RuntimeError("Post-apply verification failed")
         atomic(JOURNAL, None)
         return 200, after
@@ -165,13 +225,14 @@ def apply(req):
 def handle(req):
     if req.get("op") == "boot":
         if not Path(PIN).exists():
-            command("bpftool", "map", "create", PIN, "type", "hash", "key", "4", "value", "64",
-                    "entries", "1", "name", "sky_multi_v1")
+            command("bpftool", "map", "create", PIN, "type", "hash", "key", "4", "value", str(4*WORDS),
+                    "entries", "1", "name", "sky_multi_v2")
         # Finish an interrupted transaction before the network and qdisc are ready.
         if JOURNAL.exists():
             j = json.loads(JOURNAL.read_text())
             atomic(CONFIG, j["config"])
             atomic(FQ_CONFIG, j["fq"])
+            atomic(CHANNEL_FILE, j.get("channel_file"))
             atomic(JOURNAL, None)
         put(json.loads(contents(CONFIG) or json.dumps(DEFAULT)))
         return 200, {"ready": True}
@@ -189,8 +250,8 @@ def main():
     with open("/run/lock/skyline-multicopy.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if arg == "bridge":
-            line = sys.stdin.buffer.readline(8193)
-            if len(line) > 8192:
+            line = sys.stdin.buffer.readline(65537)
+            if len(line) > 65536:
                 raise ValueError("Request too large")
             req = json.loads(line)
             if not isinstance(req, dict) or req.get("op") not in ("state", "apply"):
@@ -202,9 +263,11 @@ def main():
             values = before["live"].copy()
             if arg == "original":
                 values["mode"] = arg
-            elif arg in [f"{m}-{n}" for m in ("fixed", "auto") for n in range(1,5)]:
+            elif arg in [f"{m}-{n}" for m in ("fixed", "auto") for n in range(1,LIMIT+1)]:
                 mode, n = arg.split("-")
                 values.update(mode=mode, factor=int(n))
+                if mode == "auto":
+                    values["minimum"] = min(values["minimum"], int(n))
             else:
                 raise ValueError("Expected status, original, fixed-N, auto-N, or boot")
             req = dict(op="apply", revision=before["revision"], values=values)

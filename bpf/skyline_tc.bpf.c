@@ -516,9 +516,11 @@ static __always_inline void skyline_redundancy_duplicate(struct __sk_buff *skb,
     __u16 old_hw;
     bool handshake;
     __u32 zero = 0;
-    const struct multi_policy *policy = bpf_map_lookup_elem(&sky_multi_v1, &zero);
+    const struct multi_policy *policy = bpf_map_lookup_elem(&sky_multi_v2, &zero);
     bool full = policy && (policy->mode == 1 || policy->mode == 2) &&
-                policy->factor >= 1 && policy->factor <= 4;
+                policy->factor >= 1 && policy->factor <= MULTI_LIMIT;
+    __u32 rtt_us = 0;
+    bool brake = false;
     bool adaptive = full && policy->mode == 2;
     __u32 factor = full && !adaptive ? policy->factor : 2;
 
@@ -538,6 +540,8 @@ static __always_inline void skyline_redundancy_duplicate(struct __sk_buff *skb,
         return;
 
     handshake = tcp->syn;
+    if (handshake && factor > 2)
+        factor = 2;
     sk = skb->sk;
     if (!sk)
         return;
@@ -560,8 +564,12 @@ static __always_inline void skyline_redundancy_duplicate(struct __sk_buff *skb,
                 return; /* pure ACK, bare FIN */
             if (!full && tp->bytes_acked + (__u32)(bpf_ntohl(tcp->seq) - tp->snd_una) >= cfg->bytes)
                 return;
+            rtt_us = tp->srtt_us >> 3;
             if (adaptive)
-                factor = data_factor(skb, tp, policy);
+                factor = data_factor(skb, tp, policy, &brake);
+            if (full && !brake && policy->retrans_factor &&
+                skyline_is_retransmit(skb, l4_off, 0))
+                factor = policy->retrans_factor;
             __u64 *original_bytes = bpf_map_lookup_elem(&multi_levels, &factor);
             if (original_bytes)
                 *original_bytes += skb->len;
@@ -572,24 +580,34 @@ static __always_inline void skyline_redundancy_duplicate(struct __sk_buff *skb,
      * budget. With 10ms: 2x -> 10ms; 3x -> 3,6ms; 4x -> 1,2,3ms.
      * FQ counts waiting skbs per flow, including delayed orphaned copies. */
     __u32 gap = cfg->delay_us;
+    if (factor < 1 || factor > MULTI_LIMIT) return;
     if (factor >= 3) {
-        gap /= factor == 3 ? 3 : 6;
+        gap /= (factor * (factor - 1)) / 2;
         if (gap >= 1000)
             gap -= gap % 1000;
     }
-    if (full) {
+    if (full && factor <= 4) {
         __u32 override = factor == 4 ? policy->gap4_us :
                          factor == 3 ? policy->gap3_us : policy->gap2_us;
         if (override != (__u32)-1)
             gap = override;
     }
     len = skb->len;
-#pragma unroll
-    for (int copy = 1; copy < 4; copy++) {
+    __u64 offset = 0;
+#pragma clang loop unroll(disable)
+    for (int copy = 1; copy < MULTI_LIMIT; copy++) {
         if (copy >= factor)
             break;
+        __u64 step = gap;
+        if (full && !handshake) {
+            const struct copy_gap *g = &policy->schedule[(factor - 1) & (MULTI_LIMIT-1)][copy-1];
+            if (g->us != (__u32)-1) step = g->us;
+            step += (__u64)rtt_us * g->rtt_bp / 10000;
+        }
+        offset += step;
+        if (offset > 0xffffffffULL) offset = 0xffffffffULL;
         SKYLINE_SET_CB(skb, 0, SKYLINE_REDUNDANCY_TAG);
-        SKYLINE_SET_CB(skb, 1, gap * copy);
+        SKYLINE_SET_CB(skb, 1, offset);
         if (bpf_clone_redirect(skb, skb->ifindex, 0)) {
             if (stats)
                 stats->clone_failed++;
