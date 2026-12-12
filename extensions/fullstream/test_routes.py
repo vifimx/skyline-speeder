@@ -50,6 +50,14 @@ class RouteRules(unittest.TestCase):
                          {"region": "内层", "isp": "示例运营商"})
         self.assertEqual(routes.lookup_peer("2001:db8::1", self.cfg, CAT), {"region": "", "isp": ""})
 
+    def test_automatic_defaults_skip_fixed_sockets(self):
+        cfg = {"enabled": True, "rules": [dict(rule(data_factor=2), use="auto")]}
+        word = routes.mode_mask(cfg)
+        self.assertFalse(routes.applies(word, "fixed"))
+        self.assertTrue(routes.applies(word, "auto"))
+        self.assertTrue(routes.applies(1, "fixed"))
+        self.assertFalse(routes.applies(routes.mode_mask({"enabled": True, "rules": []}), "auto"))
+
     def test_bank_abi_and_explicit_zero(self):
         self.assertEqual(routes.seed(rule(data_factor=1, data_gap=0)), (1, 0, 1, 0))
         self.assertEqual(routes.MAPS["route_scopes"][2], 4 * (5 + 16 * 7))

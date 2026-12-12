@@ -235,6 +235,17 @@ class Map:
                 raise OSError(ctypes.get_errno(), self.name)
 
 
+def mode_mask(cfg):
+    if not cfg["enabled"]:
+        return 0
+    uses = {r.get("use", "both") for r in cfg["rules"]}
+    return 8 | (2 if uses & {"both", "fixed"} else 0) | (4 if uses & {"both", "auto"} else 0)
+
+
+def applies(word, mode):
+    return bool(word and (not word & 8 or word & (1 << MODES[mode])))
+
+
 def live():
     if not (PINS / "route_control").exists():
         return 0, 0, 0, 0
@@ -295,7 +306,7 @@ def install(cfg, cat, atomic, persist=True):
     try:
         key = bytes(4)
         old_control = ctrl.get(key)
-        next_control = struct.pack("=IIqQ", bank, int(cfg["enabled"]), local_tai_offset, gen)
+        next_control = struct.pack("=IIqQ", bank, mode_mask(cfg), local_tai_offset, gen)
         if persist:
             atomic(CONFIG, json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
         try:

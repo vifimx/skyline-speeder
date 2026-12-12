@@ -573,7 +573,11 @@ static __always_inline void skyline_redundancy_duplicate(struct __sk_buff *skb,
                 return;
             rtt_us = tp->srtt_us >> 3;
             const struct route_control_value *routes = full ? bpf_map_lookup_elem(&route_control, &zero) : 0;
-            bool scoped = routes && routes->enabled;
+            /* Legacy control word 1 applied to both modes. New words carry
+             * an applicability mask so a manual-only profile has no automatic
+             * data-path cost, and automatic defaults leave fixed traffic alone. */
+            bool scoped = policy && routes && routes->enabled && (!(routes->enabled & 8) ||
+                          (routes->enabled & (1u << (policy->mode & 3))));
             if (adaptive && scoped) reactive = true;
             if (reactive || scoped) {
                 struct bpf_sock *fullsk = bpf_sk_fullsock(sk);

@@ -185,13 +185,15 @@ def state():
     if rt_map:
         cpus = bp("map", "lookup", "id", rt_map["id"], *KEY)["formatted"]["values"]
         totals = {key: sum(cpu["value"][key] for cpu in cpus) for key in cpus[0]["value"]}
+    route_supported = any(m["name"] == "route_control" for m in maps)
+    route_word = routes.live()[1] if route_supported else 0
     revision = hashlib.sha256(json.dumps([live, saved, prog["id"], gate], sort_keys=True).encode()).hexdigest()
     return dict(live=live, saved=saved, revision=revision, enabled=bool(gate["enabled"]),
                 reference_us=gate["delay_us"], fq_max=min(r["options"]["limit"] for r in queues),
                 queues=len(queues), max_channels=maximum, max_factor=LIMIT, program=prog["id"],
                 level_bytes=levels, level_clock=time.monotonic(), realtime_supported=bool(rt_map), rt_totals=totals,
-                routes_supported=any(m["name"] == "route_control" for m in maps),
-                routes_enabled=bool(routes.live()[1]) if any(m["name"] == "route_control" for m in maps) else False)
+                routes_supported=route_supported, routes_enabled=bool(route_word),
+                routes_auto=routes.applies(route_word, "auto"), routes_fixed=routes.applies(route_word, "fixed"))
 
 
 def restore(j):
