@@ -46,7 +46,8 @@ struct {
     __type(value, __u64);
 } multi_levels SEC(".maps");
 
-static __always_inline __u32 data_factor(struct __sk_buff *skb, struct tcp_sock *tp, const struct multi_policy *p, bool *brake)
+/* Separate the frame for this alternative algorithm from real-time feedback. */
+static __noinline __u32 data_factor(struct __sk_buff *skb, struct tcp_sock *tp, const struct multi_policy *p, bool *brake)
 {
     __u64 key = bpf_get_socket_cookie(skb);
     __u64 now = bpf_ktime_get_ns();

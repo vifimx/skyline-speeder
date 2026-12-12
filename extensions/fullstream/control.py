@@ -27,6 +27,11 @@ DEFAULT = dict(zip(NAMES, ["original", 3, None, None, None, 100, 200, 800, 1600,
 LIMIT = 32
 EXTRA = ["minimum", "retrans_factor", "probe"]
 DEFAULT.update(minimum=1, retrans_factor=0, probe=0, schedules={})
+RT_MAGIC = 0x52545031
+RT_DEFAULT = dict(rt_data_gap_max_us=None, rt_retry_gap_max_us=None, rt_train_rtt_pct=25,
+                  rt_up_gain_pct=5, rt_parallel_data_cap=1, rt_parallel_retry_cap=2,
+                  rt_data_gap_min_us=0, rt_retry_gap_min_us=0, rt_retry_minimum=1)
+DEFAULT.update(RT_DEFAULT)
 WORDS = len(NAMES) + len(EXTRA) + 2 * LIMIT * LIMIT
 CHANNEL_FILE = DIR / "fq-channels"
 MODES = ["original", "fixed", "auto"]
@@ -90,6 +95,20 @@ def validate(p):
             raise ValueError("Invalid " + k)
     if p["mode"] == "auto" and p["minimum"] > p["factor"]:
         raise ValueError("Automatic minimum exceeds maximum")
+    for k in ("rt_data_gap_max_us", "rt_retry_gap_max_us"):
+        if p[k] is not None and (type(p[k]) is not int or not 0 <= p[k] < MAX):
+            raise ValueError("Invalid " + k)
+    for category in ("data", "retry"):
+        lo, hi = (p[f"rt_{category}_gap_{end}_us"] for end in ("min", "max"))
+        if type(lo) is not int or not 0 <= lo < MAX or (hi is not None and lo > hi):
+            raise ValueError("Invalid automatic " + category + " gap range")
+    for k, lo, hi in (("rt_train_rtt_pct", 1, 100), ("rt_up_gain_pct", 0, 100),
+                      ("rt_parallel_data_cap", 0, LIMIT), ("rt_parallel_retry_cap", 0, LIMIT),
+                      ("rt_retry_minimum", 1, LIMIT)):
+        if type(p[k]) is not int or not lo <= p[k] <= hi:
+            raise ValueError("Invalid " + k)
+    if p["mode"] == "auto" and p["probe"] == 2 and p["rt_retry_minimum"] > (p["retrans_factor"] or p["factor"]):
+        raise ValueError("Automatic retry minimum exceeds maximum")
     if not isinstance(p["schedules"], dict):
         raise ValueError("Expected a table of copy schedules")
     profiles = {str(i) for i in range(2, LIMIT + 1)}
@@ -120,6 +139,7 @@ def put(p):
     vals = [MODES.index(p["mode"])] + [MAX if p[k] is None else p[k] for k in NAMES[1:]]
     vals.extend(p[k] for k in EXTRA)
     steps = [MAX, 0] * (LIMIT * LIMIT)
+    steps[:1+len(RT_DEFAULT)] = [RT_MAGIC, *(MAX if p[k] is None else p[k] for k in RT_DEFAULT)]
     for key, pairs in p["schedules"].items():
         for i, (delay, rtt) in enumerate(pairs):
             pos = 2 * ((int(key) - 1) * LIMIT + i)
@@ -136,6 +156,11 @@ def read_map():
     raw = rows[0]["value"]
     vals = struct.unpack(f"={WORDS}I", bytes(int(v, 16) if isinstance(v, str) else v for v in raw))
     p = dict(zip(NAMES + EXTRA, vals))
+    row = len(NAMES) + len(EXTRA)
+    if vals[row] == RT_MAGIC:
+        for i, name in enumerate(RT_DEFAULT, 1):
+            value = vals[row+i]
+            p[name] = None if name.endswith("_us") and value == MAX else value
     p["schedules"] = {}
     for n in range(2, LIMIT + 1):
         pos = len(NAMES) + len(EXTRA) + 2 * (n - 1) * LIMIT
@@ -186,14 +211,36 @@ def state():
         cpus = bp("map", "lookup", "id", rt_map["id"], *KEY)["formatted"]["values"]
         totals = {key: sum(cpu["value"][key] for cpu in cpus) for key in cpus[0]["value"]}
     route_supported = any(m["name"] == "route_control" for m in maps)
-    route_word = routes.live()[1] if route_supported else 0
+    _, route_word, _, route_generation = routes.live() if route_supported else (0, 0, 0, 0)
+    route_auto = routes.applies(route_word, "auto")
+    route_fixed = routes.applies(route_word, "fixed")
+    # Older real-time programs switched to feedback whenever automatic rules
+    # existed, including on legacy strategies. Report the attached behavior.
+    extended = "rejected" in totals
+    active_rules = (policy["mode"] == "fixed" and route_fixed) or (
+        policy["mode"] == "auto" and route_auto and (policy["probe"] == 2 or not extended))
+    copy_map = next((m for m in maps if m["name"] == "redundancy_stat"), None)
+    copy_total = None
+    if copy_map:
+        entry = bp("map", "lookup", "id", copy_map["id"], *KEY)
+        cpus = entry.get("formatted", {}).get("values", [])
+        if cpus and all("bytes" in cpu["value"] for cpu in cpus):
+            copy_total = sum(cpu["value"]["bytes"] for cpu in cpus)
+    interface = conf["runtime"]["tc_interface"]
+    try:
+        tx = int((Path("/sys/class/net") / interface / "statistics/tx_bytes").read_text())
+    except (OSError, ValueError):
+        tx = None
     revision = hashlib.sha256(json.dumps([live, saved, prog["id"], gate], sort_keys=True).encode()).hexdigest()
     return dict(live=live, saved=saved, revision=revision, enabled=bool(gate["enabled"]),
                 reference_us=gate["delay_us"], fq_max=min(r["options"]["limit"] for r in queues),
                 queues=len(queues), max_channels=maximum, max_factor=LIMIT, program=prog["id"],
                 level_bytes=levels, level_clock=time.monotonic(), realtime_supported=bool(rt_map), rt_totals=totals,
                 routes_supported=route_supported, routes_enabled=bool(route_word),
-                routes_auto=routes.applies(route_word, "auto"), routes_fixed=routes.applies(route_word, "fixed"))
+                routes_auto=route_auto, routes_fixed=route_fixed,
+                routes_current=bool(gate["enabled"] and active_rules), rt_options_supported=extended,
+                routes_generation=str(route_generation), copy_bytes_total=copy_total,
+                copy_counter_id=copy_map["id"] if copy_map else None, interface_tx_bytes=tx)
 
 
 def restore(j):
@@ -214,11 +261,13 @@ def apply(req):
     args = dict(req["values"])
     limit = args.pop("fq_limit")
     channels = args.pop("channels", before["live"]["channels"])
-    for k in (*EXTRA, "schedules"):
+    for k in (*EXTRA, "schedules", *RT_DEFAULT):
         args.setdefault(k, before["live"][k])
     validate(args)
     if args["mode"] == "auto" and args["probe"] == 2 and not before["realtime_supported"]:
         raise ValueError("当前内核程序未加载实时调节功能")
+    if not before["rt_options_supported"] and any(args[k] != before["live"][k] for k in RT_DEFAULT):
+        raise ValueError("当前内核程序不支持修改实时调节参数")
     args["schedules"] = {n: pairs for n, pairs in args["schedules"].items()
                          if any(pair != [None, 0] for pair in pairs)}
     if channels is None and before["live"]["channels"] is not None:

@@ -1,6 +1,15 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* Per-socket feedback. Socket storage dies with the socket; only aggregate
  * counters are exported. The policy and scheduled gaps use the existing ABI. */
+/* The row for one total transmission has no copy intervals. Keep its ABI
+ * size unchanged and tag its first words so older policies use the defaults. */
+#define RT_OPTIONS_MAGIC 0x52545031u
+struct rt_options {
+    __u32 magic, data_gap_max, retry_gap_max, train_rtt_pct, up_gain_pct;
+    __u32 parallel_data_cap, parallel_retry_cap, data_gap_min, retry_gap_min, retry_minimum;
+};
+_Static_assert(sizeof(struct rt_options) <= sizeof(((struct multi_policy *)0)->schedule[0]), "option row size");
+
 struct rt_state {
     struct route_seed seed;
     __u64 rule_generation, peer_check, peer_acked, last_bulk;
@@ -21,7 +30,7 @@ struct {
 struct rt_counters {
     __u64 data_bytes, data_copy_bytes, retry_bytes, retry_copy_bytes;
     __u64 data_copies, retry_copies, data_gap_sum, retry_gap_sum;
-    __u64 probes, accepted, guard_bytes, parallel_bytes;
+    __u64 probes, accepted, guard_bytes, parallel_bytes, rejected;
 };
 struct {
     __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
@@ -104,18 +113,23 @@ static __always_inline void rt_reset(struct rt_state *s, struct tcp_sock *tp, __
     s->offered = 0;
 }
 
-/* Constrain the entire train to a quarter RTT. The configured daemon delay
- * is an additional ceiling on each step, including an explicit zero. */
-static __always_inline __u32 rt_gap(__u32 gap, __u32 rtt, __u32 factor, __u32 ceiling)
+/* Limit each adjacent gap and the span from original to last copy. */
+static __always_inline __u32 rt_gap(__u32 gap, __u32 rtt, __u32 factor,
+                                    __u32 minimum, __u32 ceiling, __u32 train_pct)
 {
     if (factor <= 1)
         return 0;
-    __u32 span = (rtt / 4) / (factor - 1);
-    if (gap > span) gap = span;
+    if (gap < minimum) gap = minimum;
+    if (rtt) {
+        __u32 span = (__u64)rtt * train_pct / (100 * (factor - 1));
+        if (gap > span) gap = span;
+    }
     return gap < ceiling ? gap : ceiling;
 }
 
-static __always_inline void rt_update(struct rt_state *s, struct tcp_sock *tp,
+/* Keep the feedback calculation out of the TC entry frame. Its spills must
+ * not add to the separate route resolver's verifier call-stack budget. */
+static __noinline void rt_update(struct rt_state *s, struct tcp_sock *tp,
                                       const struct multi_policy *p, __u32 ceiling,
                                       struct rt_counters *totals)
 {
@@ -124,6 +138,14 @@ static __always_inline void rt_update(struct rt_state *s, struct tcp_sock *tp,
     __u32 floor = tp->rtt_min.s[0].v;
     __u32 low = p->minimum, high = p->factor;
     __u32 retry_max = p->retrans_factor ? p->retrans_factor : high;
+    const struct rt_options *o = (const void *)&p->schedule[0][0];
+    bool configured = o->magic == RT_OPTIONS_MAGIC;
+    __u32 data_ceiling = configured && o->data_gap_max != ~0U ? o->data_gap_max : ceiling;
+    __u32 retry_ceiling = configured && o->retry_gap_max != ~0U ? o->retry_gap_max : ceiling;
+    __u32 data_gap_min = configured ? o->data_gap_min : 0;
+    __u32 retry_gap_min = configured ? o->retry_gap_min : 0;
+    __u32 retry_low = configured ? o->retry_minimum : 1;
+    __u32 train_pct = configured ? o->train_rtt_pct : 25;
     if (!s->epoch) {
         s->factor = low;
         s->retry = low < retry_max ? low : retry_max;
@@ -131,10 +153,14 @@ static __always_inline void rt_update(struct rt_state *s, struct tcp_sock *tp,
             s->factor = s->seed.data_factor < low ? low : s->seed.data_factor;
             if (s->factor > high) s->factor = high;
         }
-        if (s->seed.retry_factor) s->retry = s->seed.retry_factor > retry_max ? retry_max : s->seed.retry_factor;
+        if (s->seed.retry_factor) s->retry = s->seed.retry_factor;
+        if (s->retry < retry_low) s->retry = retry_low;
+        if (s->retry > retry_max) s->retry = retry_max;
         s->previous_rtt = rtt;
-        s->gap = s->seed.data_gap ? s->seed.data_gap - 1 : rt_gap(rtt/64, rtt, s->factor, ceiling);
-        s->retry_gap = s->seed.retry_gap ? s->seed.retry_gap - 1 : rt_gap(rtt/48, rtt, s->retry, ceiling);
+        s->gap = rt_gap(s->seed.data_gap ? s->seed.data_gap - 1 : rtt/64,
+                        rtt, s->factor, data_gap_min, data_ceiling, train_pct);
+        s->retry_gap = rt_gap(s->seed.retry_gap ? s->seed.retry_gap - 1 : rtt/48,
+                              rtt, s->retry, retry_gap_min, retry_ceiling, train_pct);
         rt_reset(s, tp, now);
         return;
     }
@@ -172,15 +198,25 @@ static __always_inline void rt_update(struct rt_state *s, struct tcp_sock *tp,
     if (s->peers >= 2) {
         /* Multiple bulk streams can keep the path busy without amplifying
          * all of them. Permit a recovery probe if ACK progress collapses. */
-        high = low;
-        if (!(s->recent_rate && (__u64)rate * 2 < s->recent_rate && loss >= p->four_bp))
-            retry_max = 1;
-        else if (retry_max > 2)
-            retry_max = 2;
+        __u32 data_cap = configured ? o->parallel_data_cap : 1;
+        __u32 retry_cap = configured ? o->parallel_retry_cap : 2;
+        if (data_cap && high > data_cap) high = data_cap;
+        if (low > high) low = high;
+        if (retry_cap && retry_max > retry_cap) retry_max = retry_cap;
+        bool collapse = s->recent_rate && (__u64)rate * 2 < s->recent_rate;
+        if (!(loss >= p->four_bp && (collapse || s->probing == 2))) retry_max = 1;
+        if (retry_low > retry_max) retry_low = retry_max;
     }
-    if (s->factor > high || s->retry > retry_max) {
+    /* A new ceiling can equal the active trial but exclude its old baseline.
+     * Discard that pair before a rejection could restore the excluded count. */
+    bool obsolete = (s->probing == 1 && (s->incumbent < low || s->incumbent > high)) ||
+                    (s->probing == 2 && (s->incumbent < retry_low || s->incumbent > retry_max));
+    if (obsolete || s->factor > high || s->retry > retry_max || s->retry < retry_low || s->factor < low) {
         s->probing = 0;
+        if (obsolete) s->wait = p->down_windows;
+        if (s->factor < low) s->factor = low;
         if (s->factor > high) s->factor = high;
+        if (s->retry < retry_low) s->retry = retry_low;
         if (s->retry > retry_max) s->retry = retry_max;
     }
     s->recent_rate = s->recent_rate ? ((__u64)s->recent_rate * 3 + rate) / 4 : rate;
@@ -210,11 +246,15 @@ static __always_inline void rt_update(struct rt_state *s, struct tcp_sock *tp,
             bool up = active > s->incumbent;
             __u32 extra = cost > s->base_cost ? (cost-s->base_cost)/8 : 0;
             if (extra > 12) extra = 12;
-            bool cheaper = (__u64)cost * 100 < (__u64)s->base_cost * 90;
-            __u32 required = cheaper ? 97 : up ? 105 + extra : cost < s->base_cost ? 95 : 100;
+            bool cheaper = (__u64)cost * 100 <= (__u64)s->base_cost * 90;
+            /* Every upward step must buy throughput, even if the following
+             * sample had fewer native retransmissions and looked cheaper. */
+            __u32 gain = configured ? o->up_gain_pct : 5;
+            __u32 required = up ? 100 + gain + extra : cheaper ? 97 : 100;
             if ((__u64)rate*100 < (__u64)s->base_rate*required || (up && !bytes)) {
                 if (data_trial) s->factor = s->incumbent;
                 else s->retry = s->incumbent;
+                if (totals) totals->rejected++;
             } else if (totals) {
                 totals->accepted++;
             }
@@ -230,16 +270,14 @@ static __always_inline void rt_update(struct rt_state *s, struct tcp_sock *tp,
             __u32 turn = s->rounds++;
             bool data_trial = retry_max <= 1 || (high > low && ((turn & 1) || repeats < 3));
             __u32 current = data_trial ? s->factor : s->retry;
-            __u32 minimum = data_trial ? low : 1;
+            __u32 minimum = data_trial ? low : retry_low;
             __u32 maximum = data_trial ? high : retry_max;
             __u32 candidate = current;
-            if (current > minimum && ((turn & 2) || loss < p->low_bp || capped || !queued))
+            if (current > minimum && (turn == 0 || (turn & 2) || loss < p->low_bp || capped || !queued))
                 candidate--;
             else if (current < maximum && loss >= p->two_bp && queued &&
-                     (data_trial ? !capped : repeats >= 3)) {
+                     !capped && (data_trial || repeats >= 3)) {
                 candidate++;
-                if (!data_trial && loss >= 2 * p->four_bp && maximum - current >= 3)
-                    candidate++;
             }
             if (candidate != current) {
                 s->base_rate = rate;
@@ -251,11 +289,10 @@ static __always_inline void rt_update(struct rt_state *s, struct tcp_sock *tp,
                 if (totals) totals->probes++;
             }
         }
-        s->gap = rt_gap(spacing,rtt,s->factor,ceiling);
+        s->gap = rt_gap(spacing,rtt,s->factor,data_gap_min,data_ceiling,train_pct);
         __u32 retry_span = spacing + spacing/3;
-        if (retry_span > ceiling) retry_span = ceiling;
         __u32 retry_gap = s->retry > 2 ? retry_span / (s->retry - 1) : retry_span;
-        s->retry_gap = rt_gap(retry_gap,rtt,s->retry,ceiling);
+        s->retry_gap = rt_gap(retry_gap,rtt,s->retry,retry_gap_min,retry_ceiling,train_pct);
         s->previous_rtt = rtt;
     }
     s->settle = last != s->factor || last_retry != s->retry;

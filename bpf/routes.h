@@ -71,7 +71,9 @@ static __noinline void route_select(struct tcp_sock *tp, const struct route_cont
                                     struct route_seed *seed, __u32 mode)
 {
     struct sock_common *sk = &tp->inet_conn.icsk_inet.sk.__sk_common;
-    struct route_prefix addr = { .bank = ctl->bank, .dimension = 1 };
+    /* Keep prefix IDs and scope lookup in the same bank during publication. */
+    __u32 bank = *(const volatile __u32 *)&ctl->bank & 1;
+    struct route_prefix addr = { .bank = bank, .dimension = 1 };
     if (sk->skc_family == 2) {
         addr.family = 4; addr.prefixlen = 24 + 32;
         __builtin_memcpy(addr.address, &sk->skc_daddr, 4);
@@ -92,7 +94,7 @@ static __noinline void route_select(struct tcp_sock *tp, const struct route_cont
     __u32 isp = id ? *id : 0;
     __u64 seconds = bpf_ktime_get_tai_ns() / 1000000000 + ctl->local_tai_offset;
     __u32 minute = (seconds / 60 + 3 * 1440) % (7 * 1440);
-    struct route_key key = { .bank = ctl->bank };
+    struct route_key key = { .bank = bank };
     route_apply_mode(&key, seed, minute, mode);
     if (region) { key.region = region; route_apply_mode(&key, seed, minute, mode); }
     if (isp) { key.region = 0; key.isp = isp; route_apply_mode(&key, seed, minute, mode); }

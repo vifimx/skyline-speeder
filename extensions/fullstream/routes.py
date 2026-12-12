@@ -3,10 +3,12 @@ import ctypes
 import errno
 import gzip
 import hashlib
+import heapq
 import ipaddress
 import json
 import os
 from pathlib import Path
+import sqlite3
 import struct
 import subprocess
 import time
@@ -82,6 +84,7 @@ def validate(cfg, cat):
     if not isinstance(cfg["rules"], list) or len(cfg["rules"]) > 256 or not isinstance(cfg["prefixes"], list) or len(cfg["prefixes"]) > 512:
         raise ValueError("最多保存 256 条策略、512 个自定义网段")
     names = {dim: set(cat["regions" if dim == "region" else "isps"]) for dim in DIMS}
+    names["region"].update(cat.get("countries", []))
     seen = set()
     for row in cfg["prefixes"]:
         if not isinstance(row, dict) or set(row) != {"cidr", *DIMS} or not any(row[d] for d in DIMS):
@@ -149,20 +152,92 @@ def prefix_table(cfg, cat, dim):
     return data
 
 
+COUNTRY_SOURCE = "ipverse/country-ip-blocks"
+
+
+def country_db(cat):
+    version = cat["sources"][COUNTRY_SOURCE]
+    if not isinstance(version, str) or len(version) != 40 or any(c not in "0123456789abcdef" for c in version):
+        raise ValueError("无效的国家或地区前缀库版本")
+    path = CATALOG.with_name("countries-" + version + ".sqlite")
+    return sqlite3.connect(path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
+
+
+def indexed_prefixes(cfg, cat, dim):
+    # Later sources at the same prefix win: local metadata, then manual overrides.
+    local = []
+    for cidr, name in prefix_table(cfg, cat, dim).items():
+        net = ipaddress.ip_network(cidr)
+        local.append((net.version, net.network_address.packed, net.prefixlen, name))
+    local.sort()
+    if dim != "region" or not cat.get("countries"):
+        yield from local
+        return
+    db = country_db(cat)
+    try:
+        world = db.execute("SELECT af, addr, plen, code FROM prefixes ORDER BY af, addr, plen")
+        prev = None
+        for entry in heapq.merge(world, local, key=lambda x: x[:3]):
+            if prev is not None and prev[:3] != entry[:3]:
+                yield prev
+            prev = entry
+        if prev is not None:
+            yield prev
+    finally:
+        db.close()
+
+
+def active_prefixes(cfg, cat, dim):
+    selected = {r[dim] for r in cfg["rules"] if r[dim]}
+    if not selected:
+        return
+    # A narrower unselected network must mask a selected parent. All other
+    # unselected labels share ID zero and need no kernel entry.
+    parents = []
+    for af, addr, plen, name in indexed_prefixes(cfg, cat, dim):
+        while parents and (af != parents[-1][0] or addr > parents[-1][1]):
+            parents.pop()
+        chosen = name if name in selected else ""
+        inherited = parents[-1][2] if parents else ""
+        if chosen == inherited:
+            continue
+        hostbits = len(addr)*8 - plen
+        end = (int.from_bytes(addr, "big") + (1 << hostbits) - 1).to_bytes(len(addr), "big")
+        parents.append((af, end, chosen))
+        yield af, addr, plen, chosen
+
+
 def lookup_peer(address, cfg, cat):
     ip = ipaddress.ip_address(address)
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
         ip = ip.ipv4_mapped
     result = {}
+    networks = [ipaddress.ip_network((ip, length), strict=False) for length in range(ip.max_prefixlen, -1, -1)]
+    country = None
+    if cat.get("countries"):
+        db = country_db(cat)
+        try:
+            for net in networks:
+                country = db.execute("SELECT plen, code FROM prefixes WHERE af=? AND addr=? AND plen=?",
+                                     (ip.version, net.network_address.packed, net.prefixlen)).fetchone()
+                if country:
+                    break
+        finally:
+            db.close()
     for d in DIMS:
         entries = prefix_table(cfg, cat, d)
-        for length in range(ip.max_prefixlen, -1, -1):
-            net = str(ipaddress.ip_network((ip, length), strict=False))
-            if net in entries:
-                result[d] = entries[net]
+        result[d] = ""
+        for net in networks:
+            if d == "region" and country and country[0] > net.prefixlen:
+                result[d] = country[1]
                 break
-        else:
-            result[d] = ""
+            cidr = str(net)
+            if cidr in entries:
+                result[d] = entries[cidr]
+                break
+            if d == "region" and country and country[0] == net.prefixlen:
+                result[d] = country[1]
+                break
     return result
 
 
@@ -261,9 +336,11 @@ def state():
     _, names = validate(cfg, cat)
     bank, enabled, _, gen = live()
     rev = revision(cfg, cat)
+    mask = mode_mask(cfg)
+    matches = enabled == mask or (enabled == 1 and mask == 14)
     return dict(config=cfg, revision=rev, catalog={d: sorted(names[d]) for d in DIMS},
-                sources=cat["sources"], enabled=bool(enabled), generation=str(gen),
-                synced=bool(enabled) == cfg["enabled"] and (not enabled or gen == int(rev[:16], 16)))
+                countries=cat.get("countries", []), sources=cat["sources"], enabled=bool(enabled), generation=str(gen),
+                synced=matches and (not enabled or gen == int(rev[:16], 16)))
 
 
 def prepare(cfg, cat, bank):
@@ -271,17 +348,22 @@ def prepare(cfg, cat, bank):
     if not cfg["enabled"]:
         return
     ids = {d: {name: i for i, name in enumerate(sorted(names[d]), 1)} for d in DIMS}
+    record = struct.Struct("=IBBB16sxI")
+    capacity = MAPS["route_prefixes"][3] // 2
+    encoded = bytearray()
+    for dim, d in enumerate(DIMS, 1):
+        for af, addr, plen, name in active_prefixes(cfg, cat, d):
+            if len(encoded) >= capacity * record.size:
+                raise ValueError("所选地址范围超过内核线路表单次容量，请减少启用的地区或运营商")
+            encoded.extend(record.pack(24 + plen, bank, af, dim, addr, ids[d].get(name, 0)))
+    # Bounded 28 bytes per prospective entry. Reject oversized sets before
+    # clearing even the inactive bank, then stream the packed keys to BPF.
     prefixes, scopes = Map("route_prefixes"), Map("route_scopes")
     try:
         prefixes.clear_bank(bank, 4)
         scopes.clear_bank(bank, 0)
-        for dim, d in enumerate(DIMS, 1):
-            if not any(r[d] for r in cfg["rules"]):
-                continue
-            for cidr, name in prefix_table(cfg, cat, d).items():
-                net = ipaddress.ip_network(cidr)
-                key = struct.pack("=IBBB16sx", 24 + net.prefixlen, bank, net.version, dim, net.network_address.packed)
-                prefixes.put(key, struct.pack("=I", ids[d].get(name, 0)))
+        for key, value in struct.iter_unpack("=24s4s", encoded):
+            prefixes.put(key, value)
         for (reg, isp, use), group in groups.items():
             key = struct.pack("=3I", bank | (MODES[use] << 8), ids["region"].get(reg, 0), ids["isp"].get(isp, 0))
             val = struct.pack("=5I", *seed(group["base"]), len(group["windows"]))
@@ -340,8 +422,14 @@ def handle(req, atomic):
     cat = catalog()
     cfg = req.get("config")
     if req["op"] == "route-preview":
+        validate(cfg, cat)
         peer = lookup_peer(req["address"], cfg, cat) if req.get("address") else {d: req.get(d, "") for d in DIMS}
-        return 200, resolve(cfg, cat, peer["region"], peer["isp"], req["minute"], req.get("mode", "auto"))
+        mode, probe = req.get("mode", "auto"), req.get("probe", 2)
+        if not integer(probe, 0, 2):
+            raise ValueError("自动策略无效")
+        result = resolve(cfg, cat, peer["region"], peer["isp"], req["minute"], mode)
+        result["applicable"] = cfg["enabled"] and (mode == "fixed" or probe == 2)
+        return 200, result
     if req.get("revision") != revision(config(), cat):
         return 409, {"error": "线路设置已更新，请重新载入"}
     install(cfg, cat, atomic)

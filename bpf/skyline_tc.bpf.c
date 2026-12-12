@@ -578,7 +578,9 @@ static __always_inline void skyline_redundancy_duplicate(struct __sk_buff *skb,
              * data-path cost, and automatic defaults leave fixed traffic alone. */
             bool scoped = policy && routes && routes->enabled && (!(routes->enabled & 8) ||
                           (routes->enabled & (1u << (policy->mode & 3))));
-            if (adaptive && scoped) reactive = true;
+            /* Only the real-time strategy consumes automatic startup rules.
+             * A configured rule must not change a selected legacy algorithm. */
+            if (adaptive && !reactive) scoped = false;
             if (reactive || scoped) {
                 struct bpf_sock *fullsk = bpf_sk_fullsock(sk);
                 if (fullsk)
