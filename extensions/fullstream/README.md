@@ -16,8 +16,7 @@ Build the repository's BPF objects as described in the top-level Makefile and in
 
 ```sh
 install -d /usr/local/lib/skyline-fullstream
-install -m 0755 control.py fq_limit.py /usr/local/lib/skyline-fullstream/
-install -m 0644 joint_config.py /usr/local/lib/skyline-fullstream/
+install -m 0755 control.py fq_limit.py routes.py install_prefix_catalog.py /usr/local/lib/skyline-fullstream/
 install -m 0644 skyline-fullstream*.service skyline-fullstream.socket /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable skyline-fullstream-boot.service
@@ -38,13 +37,13 @@ The root-only Unix stream socket accepts one newline-terminated JSON request. `{
 | Field | Unit and meaning |
 | --- | --- |
 | mode, factor | original, fixed, auto. Fixed total transmissions or automatic upper bound from 1 to 32 in this build. |
-| minimum, probe | Automatic lower bound and strategy (0 for threshold tracking, 1 for acknowledged-throughput probes). |
-| retrans_factor | 0 follows regular data. Values 1 through 32 select a separate total count for retransmitted data. Automatic backoff takes precedence. |
+| minimum, probe | Automatic lower bound and strategy (0 for threshold tracking, 1 for acknowledged-throughput probes, 2 for real-time traffic-aware control). |
+| retrans_factor | In fixed and legacy automatic modes, 0 follows ordinary data and 1–32 select a total count. In real-time auto, 0 shares the ordinary ceiling and a positive value sets an independent retry ceiling. Automatic backoff takes precedence. |
 | schedules | Per-multiplier list of adjacent intervals. Key N takes N−1 pairs of [microseconds or null, RTT basis points]. A null base inherits that multiplier's spacing. A zero base starts at zero. Add 0 through 10000 basis points of the socket's smoothed RTT. |
 | gap2_us, gap3_us, gap4_us | Adjacent-copy spacing in microseconds. Zero sends immediately. Null inherits the daemon reference delay, divided by 1, 3 or 6 respectively. Divided values of at least 1 ms are rounded down to whole milliseconds. With a 10 ms reference the default positions are 10 ms, 3/6 ms, and 1/2/3 ms. |
 | low_bp, two_bp, three_bp, four_bp | Retransmission thresholds in basis points. 100 means 1%. |
 | sample_ms, sparse_ms, min_segments | Shortest evaluation interval, sparse-flow deadline, and minimum sample size. |
-| down_windows | Consecutive lower-target windows before reducing one level. |
+| down_windows | Consecutive lower-target windows for threshold tracking or cooldown windows between real-time trials. |
 | rtt_percent, slack_us | Relative RTT ceiling and additive allowance in microseconds. |
 | backoff_ms | Cooldown after a local clone failure. |
 | fq_limit | Per-flow skb queue capacity per fq leaf, bounded by the smallest total leaf packet limit. |
@@ -56,56 +55,20 @@ For example, `"schedules":{"3":[[3000,250],[7000,0]]}` at a 200 ms smoothed RTT 
 
 `sky_multi_v2` publishes the complete policy in one hash update. Upgrade the controller and TC object together. The controller imports an existing JSON policy with its previous thresholds and spacing, and supplies defaults for the new fields. The compiled bounded loop permits up to 31 extra copies. `multi_levels` counts eligible original skb bytes by selected factor and `multi_brakes` counts local automatic backoffs. Existing redundancy counters count clone submissions and local helper failures. Measure delivered application bytes at the client to compare configurations.
 
-## Joint per-route tuning
+## Real-time automatic mode
 
-Install `joint_config.py` and `joint_worker.py` alongside `control.py`, install
-`skyline-joint.service` in the system unit directory, then run
-`systemctl daemon-reload` and `systemctl enable --now skyline-joint.service`.
-Use a matching TC object containing `joint_actions`. After checking status, select
-`joint` in the site or run `control.py joint`. Existing modes and saved legacy policies
-remain supported. Boot restores the global mode and settings. The worker discovers
-the attached program and starts with fresh socket cookies after a restart.
+Set `mode=auto` and `probe=2` in the complete policy. Start with minimum 1, a data ceiling of 2, and retry ceiling 0 to use the same ceiling. A positive retry ceiling is independent. The controller reads ACKed payload, TCP retransmissions, data segments, receive window, pending data and RTT. It compares one neighboring data or retry multiplier at a time over at least four smoothed RTTs, dropping one RTT of feedback after changing levels. The acceptance threshold accounts for the amount offered to TC per acknowledged byte, including TCP retransmissions and submitted copies. A cheaper setting is periodically retested. RTT variation and retransmission pressure determine the spacing. The retry train spreads its copies within a separate delay budget.
 
-Joint mode applies to eligible TCP data on Skyline sockets. The worker samples the
-sender's established Internet sockets once per second using inet_diag via ss.
-A socket cookie identifies a connection to both inet_diag and TC. Only active data
-senders participate in the concurrent-flow count for a peer. The worker installs a
-time-limited action for each eligible cookie. Each action specifies independent
-normal and retransmitted total counts and uniform adjacent gaps, even at equal
-counts. The first data before classification, stale or absent decisions, excessive
-RTT inflation and local failure backoff use one transmission. SYN handling follows
-the existing handshake policy. No per-packet database or network lookups occur.
+Concurrent bulk transfers to the same peer and local service are detected from recent ACK progress on distinct sockets. While several streams keep the path busy, ordinary copies fall to the configured floor and a collapsing ACK rate may trigger a limited recovery probe. Sparse samples, zero receive window, excess RTT or a local clone failure reduce the allowance. A socket's observation state expires with the socket. Shared concurrency counters use expiring cookie slots. No history database or sampling service is required. The site shows aggregate submitted copies and their planned gaps. Verify end-to-end useful rate and actual interface bytes on your own route.
 
-The four candidate lists under `learning` accept independent sorted values. A
-singleton locks one coordinate. Counts include the original (1–32); spacings are
-milliseconds (0–1000, one microsecond resolution). The selector seeds single and
-concurrent senders separately, projected onto permitted candidates. It scores
-sampled actions by a recency-weighted mean log reward, shrinks sparse estimates
-toward the context average and occasionally tests a neighboring coordinate using
-an upper-confidence bonus. IP group, region/operator, local time slot, prior
-retransmitted-byte ratio and prior acknowledged rate affect historical weights.
-The reward combines acknowledged payload throughput and a low percentile of
-one-second samples. Single flows separate small advertised windows (up to `small_window_mib`, default 9 MiB) from larger ones. The small-window seed is 4/4 copies with 3 ms spacing. After a new local backoff or substantial RTT protection the worker holds a conservative in-range candidate for `recovery_windows` evaluations (default two). The kernel cooldown still takes priority. Newly triggered protection contributes a throughput penalty, while inherited cooldowns, short transition windows and severely buffer-limited observations remain diagnostic. Sender retransmitted bytes can include reordering. A transport
-window is not an end-to-end application benchmark.
+## Per-region, carrier and time rules
 
-By default logs are local and private, retained for seven days and at most
-100000 samples. A periodic purge enforces both limits; setting retention to zero
-clears stored history and disables disk learning. Keep the directory
-`/var/lib/skyline-joint` private, including its SQLite WAL and HMAC key. Address
-and subnet groups store keyed identifiers (IPv4 /24, IPv6 /56); group-only mode
-omits that identifier. Optional keep_rules override the retention period by private peer identifier, region or operator, with the most specific matching rule first. Global zero disables every group. Older entries expire according to the retention policy.
-Each logged window links to a saved configuration snapshot. The revision includes
-the persisted Skyline, copy policy and fq settings, so unrelated configurations do
-not train each other. Changing log limits or candidate lists reuses compatible observations; excluded actions are filtered before selection. Availability and effective setting adoption are reported by
-the worker heartbeat. `joint_status.flows` contains kernel action readback and
-separate counts of bytes that actually used each branch. No traffic produces no
-effective sample. The evidence is an egress decision, not a count of delivered
-duplicate packets.
+The optional rules live in `/etc/skyline-speeder/routes.json`. They apply at the first eligible TCP payload. Fixed mode uses the resolved counts and gaps throughout that connection. Automatic mode uses them as initial values within its configured factor ceilings and then runs the real-time controller. Prefix-only mode keeps its standard behavior. Changes to enabled rules take effect on fresh connections. Switching rules off restores global fixed behavior. The master redundancy switch applies to all modes.
 
-Optional offline labels require Python maxminddb. Set `SKYLINE_GEO_DB` to a local
-City MMDB and `SKYLINE_ISP_DB` to a local ASN/operator MMDB in a systemd drop-in.
-Missing labels fall back to `?`. User-supplied CIDR rules override either database
-using longest-prefix matching. No visitor address is sent to an external service.
-Use an IANA time zone for grouping. The socket bridge also supports `op: history`
-with a text filter and exclusive row cursor, or a configuration revision for snapshot
-lookup. Switch to an existing fixed/auto policy to leave joint mode immediately.
+For each field the order from lowest to highest priority is global policy, default rule, region, carrier, then region plus carrier. Within each scope an all-day rule applies first, followed by matching times from broadest to narrowest. An empty value inherits. An explicit zero gap schedules an immediate copy. A fixed rule gap supersedes that packet class's manual spacing schedule. When a fixed count changes and no gap was supplied, the corresponding global multiplier schedule applies. Automatic gaps revert to live estimation after startup. Time uses Beijing time (UTC+8), Monday through Sunday, start inclusive and end exclusive. Overnight windows belong to the starting day. Within a scope, disjoint windows and proper subwindows are valid. Partial overlaps and duplicates give a validation error.
+
+Use the site's rule editor and preview, or send `route-state`, `route-preview` and `route-apply` to the local bridge. Writes require the current revision. The boot unit restores the rules and the pinned maps. The loader builds an inactive map bank before switching new connections to it. The rules run on the server without per-connection database writes or an online address lookup.
+
+Install the optional Chinese prefix catalog by running `install_prefix_catalog.py` once. The installer downloads a pinned revision of each source per run. Rerun it and reapply the rules to refresh your installation. Province coverage comes from [metowolf/iplist](https://github.com/metowolf/iplist/tree/master/data/cncity). The IPv4 and IPv6 carrier lists come from [gaoyifan/china-operator-ip](https://github.com/gaoyifan/china-operator-ip/tree/ip-lists). Custom IPv4/IPv6 CIDRs work without the catalog. Matching uses the most specific prefix for each dimension, with explicit local labels preferred on identical prefixes. Unknown dimensions inherit. Location describes the TCP peer's network exit.
+
+When migrating from the retired learner, stop and disable its separate service before upgrading the controller. On boot the new controller strips retired learning settings and converts an old learning-only mode to fixed one copy. The optional catalog and the rule file hold configuration. Neither requires an IP history or an identity key.

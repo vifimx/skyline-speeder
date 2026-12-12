@@ -69,7 +69,7 @@ COMPAT_CFLAGS := -include $(COMPAT_HEADER)
 endif
 endif
 
-$(BPF_DIR)/skyline_tc.bpf.o: bpf/multi.h
+$(BPF_DIR)/skyline_tc.bpf.o: bpf/multi.h bpf/realtime.h bpf/routes.h
 
 $(BPF_DIR)/%.bpf.o: bpf/%.bpf.c bpf/include/skyline_abi.h $(VMLINUX_H) $(COMPAT_HEADER)
 	@mkdir -p $(BPF_DIR)
