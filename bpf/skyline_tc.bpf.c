@@ -579,9 +579,18 @@ static __always_inline void skyline_redundancy_duplicate(struct __sk_buff *skb,
                 struct bpf_sock *fullsk = bpf_sk_fullsock(sk);
                 if (fullsk)
                     rt = bpf_sk_storage_get(&rt_flows, fullsk, 0, BPF_SK_STORAGE_GET_F_CREATE);
-                if (rt && scoped && !rt->rule_generation) {
-                    route_select(tp, routes, &rt->seed);
+                if (rt && !scoped && rt->rule_generation)
+                    __builtin_memset(rt, 0, sizeof(*rt));
+                if (rt && scoped && (!rt->rule_generation || rt->seed_mode != policy->mode)) {
+                    /* A newly enabled rule should not reseed a transfer that
+                     * already ACKed payload. Switching modes also discards
+                     * a seed that was selected specifically for the old one. */
+                    bool starting = !rt->epoch && !rt->rule_generation && tp->bytes_acked <= 1;
+                    __builtin_memset(rt, 0, sizeof(*rt));
+                    if (starting)
+                        route_select(tp, routes, &rt->seed, policy->mode);
                     rt->rule_generation = routes->generation;
+                    rt->seed_mode = policy->mode;
                 }
             }
             if (reactive) {

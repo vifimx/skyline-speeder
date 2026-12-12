@@ -23,6 +23,7 @@ MAPS = {
     "route_scopes": ("hash", 12, 468, 2048, 1),
 }
 WEEK = 10080
+MODES = {"both": 0, "fixed": 1, "auto": 2}
 
 
 def catalog():
@@ -96,7 +97,7 @@ def validate(cfg, cat):
                 names[d].add(row[d])
     groups = {}
     for r in cfg["rules"]:
-        if not isinstance(r, dict) or set(r) != {*DIMS, *FIELDS, "days", "start", "end"}:
+        if not isinstance(r, dict) or set(r) - {"use"} != {*DIMS, *FIELDS, "days", "start", "end"}:
             raise ValueError("线路策略字段无效")
         for d in DIMS:
             if not label(r[d]) or (r[d] and r[d] not in names[d]):
@@ -112,7 +113,10 @@ def validate(cfg, cat):
         for f in FIELDS:
             if r[f] is not None and not (integer(r[f], 1, 32) if f.endswith("factor") else integer(r[f], 0, 0xfffffffe)):
                 raise ValueError("倍率应为 1–32 份，间隔应为非负微秒")
-        key = tuple(r[d] for d in DIMS)
+        use = r.get("use", "both")
+        if use not in MODES:
+            raise ValueError("请选择固定、自动或两种模式")
+        key = (r["region"], r["isp"], use)
         group = groups.setdefault(key, {"base": None, "windows": [], "masks": []})
         if base_rule(r):
             if group["base"]:
@@ -162,19 +166,23 @@ def lookup_peer(address, cfg, cat):
     return result
 
 
-def resolve(cfg, cat, region, isp, minute):
+def resolve(cfg, cat, region, isp, minute, mode="auto"):
     if not integer(minute, 0, WEEK - 1):
         raise ValueError("请填写有效的北京时间和星期")
+    if mode not in ("auto", "fixed"):
+        raise ValueError("请选择自动或固定模式预览")
     groups, _ = validate(cfg, cat)
     fields, source, hits = {}, {}, []
-    for key in dict.fromkeys([("", ""), (region, ""), ("", isp), (region, isp)]):
+    scopes = dict.fromkeys([("", ""), (region, ""), ("", isp), (region, isp)])
+    for key in [(*scope, use) for scope in scopes for use in ("both", mode)]:
         group = groups.get(key)
         if not group:
             continue
         for r in [group["base"], *group["windows"]]:
             if r is None or (not base_rule(r) and not any(a <= minute < b for a, b in intervals(r))):
                 continue
-            name = scope_name(r) + " · " + describe_window(r)
+            use = {"auto": " · 自动", "fixed": " · 固定"}.get(r.get("use"), "")
+            name = scope_name(r) + use + " · " + describe_window(r)
             hits.append(name)
             for f in FIELDS:
                 if r[f] is not None:
@@ -217,7 +225,8 @@ class Map:
         prev, keys = None, []
         while self.lib.bpf_map_get_next_key(self.fd, prev, buf) == 0:
             prev = buf.raw
-            if prev[offset] == bank:
+            owner = (struct.unpack_from("=I", prev)[0] & 1) if self.name == "route_scopes" else prev[offset]
+            if owner == bank:
                 keys.append(prev)
         if ctypes.get_errno() != errno.ENOENT:
             raise OSError(ctypes.get_errno(), self.name)
@@ -262,8 +271,8 @@ def prepare(cfg, cat, bank):
                 net = ipaddress.ip_network(cidr)
                 key = struct.pack("=IBBB16sx", 24 + net.prefixlen, bank, net.version, dim, net.network_address.packed)
                 prefixes.put(key, struct.pack("=I", ids[d].get(name, 0)))
-        for (reg, isp), group in groups.items():
-            key = struct.pack("=3I", bank, ids["region"].get(reg, 0), ids["isp"].get(isp, 0))
+        for (reg, isp, use), group in groups.items():
+            key = struct.pack("=3I", bank | (MODES[use] << 8), ids["region"].get(reg, 0), ids["isp"].get(isp, 0))
             val = struct.pack("=5I", *seed(group["base"]), len(group["windows"]))
             for r in group["windows"]:
                 val += struct.pack("=7I", r["days"], *window(r), *seed(r))
@@ -321,7 +330,7 @@ def handle(req, atomic):
     cfg = req.get("config")
     if req["op"] == "route-preview":
         peer = lookup_peer(req["address"], cfg, cat) if req.get("address") else {d: req.get(d, "") for d in DIMS}
-        return 200, resolve(cfg, cat, peer["region"], peer["isp"], req["minute"])
+        return 200, resolve(cfg, cat, peer["region"], peer["isp"], req["minute"], req.get("mode", "auto"))
     if req.get("revision") != revision(config(), cat):
         return 409, {"error": "线路设置已更新，请重新载入"}
     install(cfg, cat, atomic)

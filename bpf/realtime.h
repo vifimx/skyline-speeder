@@ -4,7 +4,7 @@
 struct rt_state {
     struct route_seed seed;
     __u64 rule_generation, peer_check, peer_acked, last_bulk;
-    __u32 peers, recent_rate;
+    __u32 peers, recent_rate, seed_mode;
     __u64 epoch, acked, offered, hold_until;
     __u32 sent, retrans, factor, retry, incumbent;
     __u32 base_rate, base_cost, previous_rtt, gap, retry_gap;

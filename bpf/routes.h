@@ -58,8 +58,17 @@ static __noinline void route_scope_apply(struct route_key *key, struct route_see
     }
 }
 
+static __always_inline void route_apply_mode(struct route_key *key, struct route_seed *seed,
+                                            __u32 minute, __u32 mode)
+{
+    route_scope_apply(key, seed, minute);
+    key->bank |= mode << 8;
+    route_scope_apply(key, seed, minute);
+    key->bank &= 1;
+}
+
 static __noinline void route_select(struct tcp_sock *tp, const struct route_control_value *ctl,
-                                    struct route_seed *seed)
+                                    struct route_seed *seed, __u32 mode)
 {
     struct sock_common *sk = &tp->inet_conn.icsk_inet.sk.__sk_common;
     struct route_prefix addr = { .bank = ctl->bank, .dimension = 1 };
@@ -84,8 +93,8 @@ static __noinline void route_select(struct tcp_sock *tp, const struct route_cont
     __u64 seconds = bpf_ktime_get_tai_ns() / 1000000000 + ctl->local_tai_offset;
     __u32 minute = (seconds / 60 + 3 * 1440) % (7 * 1440);
     struct route_key key = { .bank = ctl->bank };
-    route_scope_apply(&key, seed, minute);
-    if (region) { key.region = region; route_scope_apply(&key, seed, minute); }
-    if (isp) { key.region = 0; key.isp = isp; route_scope_apply(&key, seed, minute); }
-    if (region && isp) { key.region = region; route_scope_apply(&key, seed, minute); }
+    route_apply_mode(&key, seed, minute, mode);
+    if (region) { key.region = region; route_apply_mode(&key, seed, minute, mode); }
+    if (isp) { key.region = 0; key.isp = isp; route_apply_mode(&key, seed, minute, mode); }
+    if (region && isp) { key.region = region; route_apply_mode(&key, seed, minute, mode); }
 }

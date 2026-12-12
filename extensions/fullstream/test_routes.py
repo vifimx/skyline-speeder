@@ -28,6 +28,14 @@ class RouteRules(unittest.TestCase):
         self.assertEqual(routes.resolve(self.cfg, CAT, "", "", 42)["fields"], {"data_factor": 1, "retry_gap": 0})
         self.assertEqual(routes.resolve(self.cfg, CAT, "示例地区", "", 42)["fields"]["data_factor"], 2)
 
+    def test_mode_only_start_does_not_override_fixed(self):
+        self.cfg["rules"].append(dict(rule(data_factor=2), use="auto"))
+        self.cfg["rules"].append(dict(rule(retry_factor=4), use="fixed"))
+        a=routes.resolve(self.cfg, CAT, "", "", 0, "auto")["fields"]
+        b=routes.resolve(self.cfg, CAT, "", "", 0, "fixed")["fields"]
+        self.assertEqual(a, {"data_factor": 2, "retry_gap": 0})
+        self.assertEqual(b, {"data_factor": 1, "retry_gap": 0, "retry_factor": 4})
+
     def test_order_and_duplicates(self):
         a = routes.resolve(self.cfg, CAT, "", "示例运营商", 45)
         self.cfg["rules"].reverse()
